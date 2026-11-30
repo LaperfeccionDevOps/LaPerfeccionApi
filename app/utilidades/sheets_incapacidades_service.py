@@ -22,6 +22,18 @@ ESTADOS_GOOGLE_SHEETS = {
     "PAGADO": "PAGADA",
     "NEGADO": "NEGADA",
     "SIN RECOBRO": "SIN RECOBRO",
+    "SIN_RECOBRO": "SIN RECOBRO",
+}
+
+ESTADOS_PERMITIDOS_GOOGLE_SHEETS = {
+    "APROBADA",
+    "PENDIENTE RADICACION",
+    "RADICADO",
+    "EN PROCESO DE PAGO",
+    "PAGADO",
+    "NEGADO",
+    "SIN RECOBRO",
+    "SIN_RECOBRO",
 }
 
 ENCABEZADOS = [
@@ -115,7 +127,8 @@ def obtener_datos_incapacidad(
             i."FechaRadicacion",
             i."FechaPago",
             i."ValorPagado",
-            i."Estado"
+            i."Estado",
+            i."CausalNegacion"
         FROM public."IncapacidadTrabajador" i
         INNER JOIN public."RegistroPersonal" rp
             ON rp."IdRegistroPersonal" =
@@ -176,7 +189,7 @@ def construir_datos_google_sheets(datos) -> dict:
             datos["DescripcionTipoIncapacidad"]
         ).upper(),
         "N": eps,
-        "O": _formatear_texto(datos["NumeroRadicado"]),
+        "O": _formatear_texto(datos["NumeroRadicado"]).upper(),
         "P": _formatear_fecha(datos["FechaRadicacion"]),
         "Q": _formatear_fecha(datos["FechaPago"]),
         "R": _formatear_valor(datos["ValorPagado"]),
@@ -304,6 +317,59 @@ def _actualizar_fila_incapacidad(
     )
 
 
+def _aplicar_formato_fechas(service, spreadsheet_id: str, numero_fila: int):
+    metadata = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        fields="sheets(properties(sheetId,title))",
+    ).execute()
+    sheet_id = next(
+        hoja["properties"]["sheetId"]
+        for hoja in metadata["sheets"]
+        if hoja["properties"]["title"] == NOMBRE_HOJA
+    )
+    solicitudes = []
+    for columna in (4, 5, 15, 16):
+        solicitudes.append({
+            "repeatCell": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": numero_fila - 1,
+                    "endRowIndex": numero_fila,
+                    "startColumnIndex": columna,
+                    "endColumnIndex": columna + 1,
+                },
+                "cell": {"userEnteredFormat": {"numberFormat": {
+                    "type": "DATE", "pattern": "dd/mm/yyyy",
+                }}},
+                "fields": "userEnteredFormat.numberFormat",
+            }
+        })
+    service.spreadsheets().batchUpdate(
+        spreadsheetId=spreadsheet_id,
+        body={"requests": solicitudes},
+    ).execute()
+
+
+def _retirar_fila_incapacidad(service, spreadsheet_id: str, numero_fila: int):
+    # No borrar información manual sin una política de conservación aprobada.
+    respuesta = service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"{NOMBRE_HOJA}!A{numero_fila}:V{numero_fila}",
+        valueRenderOption="FORMULA",
+    ).execute()
+    fila = (respuesta.get("values") or [[]])[0]
+    if any(len(fila) > i and fila[i] not in (None, "")
+           for i in (1, 8, 9, 10, 11, 18, 20)):
+        raise RuntimeError("Retiro pendiente: la fila contiene datos manuales o pendientes de definición.")
+
+    # Limpiar únicamente el registro, sin desplazar otras filas ni sus formatos.
+    return service.spreadsheets().values().clear(
+        spreadsheetId=spreadsheet_id,
+        range=f"{NOMBRE_HOJA}!A{numero_fila}:V{numero_fila}",
+        body={},
+    ).execute()
+
+
 def sincronizar_incapacidad_google_sheets(
     db: Session,
     id_incapacidad: int,
@@ -314,16 +380,6 @@ def sincronizar_incapacidad_google_sheets(
             id_incapacidad=id_incapacidad,
         )
 
-        if not datos:
-            return {
-                "success": False,
-                "id_incapacidad": id_incapacidad,
-                "message": (
-                    "La incapacidad no existe, "
-                    "está inactiva o es un borrador."
-                ),
-            }
-
         spreadsheet_id = _obtener_spreadsheet_id()
 
         service = get_sheets_service()
@@ -333,15 +389,26 @@ def sincronizar_incapacidad_google_sheets(
             spreadsheet_id=spreadsheet_id,
         )
 
-        datos_sheet = construir_datos_google_sheets(
-            datos
-        )
-
         numero_fila = _buscar_fila_incapacidad(
             service=service,
             spreadsheet_id=spreadsheet_id,
             id_incapacidad=id_incapacidad,
         )
+
+        estado = _formatear_texto(datos["Estado"]).upper() if datos else ""
+
+        if estado not in ESTADOS_PERMITIDOS_GOOGLE_SHEETS:
+            if numero_fila is not None:
+                _retirar_fila_incapacidad(service, spreadsheet_id, numero_fila)
+                accion = "RETIRADA"
+            else:
+                accion = "EXCLUIDA"
+            logger.info("Incapacidad %s sincronizada: %s", id_incapacidad, accion)
+            return {"success": True, "id_incapacidad": id_incapacidad, "accion": accion}
+
+        datos_sheet = construir_datos_google_sheets(datos)
+        if estado == "NEGADO":
+            datos_sheet["U"] = (datos["CausalNegacion"] or "").upper()
 
         if numero_fila is None:
             _crear_fila_incapacidad(
@@ -350,6 +417,11 @@ def sincronizar_incapacidad_google_sheets(
                 datos=datos_sheet,
             )
 
+            numero_fila = _buscar_fila_incapacidad(
+                service, spreadsheet_id, id_incapacidad
+            )
+            if numero_fila is None:
+                raise RuntimeError("No se encontró la fila recién creada.")
             accion = "CREADA"
 
         else:
@@ -361,6 +433,8 @@ def sincronizar_incapacidad_google_sheets(
             )
 
             accion = "ACTUALIZADA"
+
+        _aplicar_formato_fechas(service, spreadsheet_id, numero_fila)
 
         logger.info(
             "Incapacidad %s sincronizada: %s",

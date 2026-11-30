@@ -2164,7 +2164,6 @@ def actualizar_tipo_incapacidad_nomina(
             ),
         )
 
-    encolar_incapacidad(db, id_incapacidad)
     db.commit()
 
     return {
@@ -2344,7 +2343,6 @@ def actualizar_datos_incapacidad_nomina(
             id_incapacidad,
         )
 
-    encolar_incapacidad(db, id_incapacidad)
     db.commit()
 
     return {

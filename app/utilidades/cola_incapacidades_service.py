@@ -8,12 +8,13 @@ import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from sqlalchemy import text
+from sqlalchemy import text, bindparam
 
 load_dotenv(Path(__file__).resolve().parents[1] / '.env')
 from infrastructure.db.session import SessionLocal
 from utilidades.sheets_incapacidades_service import (
     sincronizar_incapacidad_google_sheets, _obtener_spreadsheet_id,
+    ESTADOS_PERMITIDOS_GOOGLE_SHEETS,
 )
 
 LOG = logging.getLogger(__name__)
@@ -38,15 +39,22 @@ def encolar_incapacidad(db, id_incapacidad):
     db.execute(text('''
         INSERT INTO public."IncapacidadGoogleSheetsSincronizacion" AS q
             ("IdIncapacidadTrabajador")
-        SELECT "IdIncapacidadTrabajador"
-        FROM public."IncapacidadTrabajador"
-        WHERE "IdIncapacidadTrabajador" = :id AND "Activo" = TRUE
-          AND UPPER("Estado") <> 'BORRADOR'
+        SELECT i."IdIncapacidadTrabajador"
+        FROM public."IncapacidadTrabajador" i
+        WHERE i."IdIncapacidadTrabajador" = :id
+          AND (
+              (i."Activo" = TRUE AND UPPER(TRIM(COALESCE(i."Estado", ''))) IN :estados)
+              OR EXISTS (
+                  SELECT 1 FROM public."IncapacidadGoogleSheetsSincronizacion" anterior
+                  WHERE anterior."IdIncapacidadTrabajador" = i."IdIncapacidadTrabajador"
+              )
+          )
         ON CONFLICT ("IdIncapacidadTrabajador") DO UPDATE SET
             "Estado" = 'PENDIENTE', "Intentos" = 0,
             "UltimoError" = NULL, "FechaActualizacion" = NOW(),
             "FechaProximoIntento" = NOW(), "Version" = q."Version" + 1
-    '''), {'id': id_incapacidad})
+    ''').bindparams(bindparam('estados', expanding=True)),
+        {'id': id_incapacidad, 'estados': sorted(ESTADOS_PERMITIDOS_GOOGLE_SHEETS)})
 
 
 def procesar_uno(id_incapacidad=None):
