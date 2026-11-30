@@ -260,3 +260,6 @@ app/logs/
 *.log
 logs/__pycache__/
 *.pyc
+
+# Alturas: PDF de ejemplo con datos personales (la plantilla .docx si se versiona)
+app/templates/alturas/*.pdf
