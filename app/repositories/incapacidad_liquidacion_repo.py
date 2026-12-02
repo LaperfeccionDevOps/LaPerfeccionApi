@@ -1,0 +1,940 @@
+
+"""Repositorio de eventos y liquidaciones de incapacidades.
+
+La transaccion pertenece al servicio llamador.
+No ejecuta commit ni llamadas a servicios externos.
+"""
+
+from decimal import Decimal
+
+from sqlalchemy import text
+
+from repositories.gestion_salarial_repo import GestionSalarialRepo
+
+
+# Sin versiones autorizadas hasta confirmacion formal de Nomina.
+VERSIONES_REGLA_AUTORIZADAS = frozenset()
+
+
+class IncapacidadLiquidacionRepo:
+
+    def __init__(self, db):
+        self.db = db
+
+    # =====================================================
+    # 1. METODOS INTERNOS
+    # =====================================================
+
+    def _una_fila(self, consulta, parametros):
+
+        fila = self.db.execute(
+            text(consulta),
+            parametros
+        ).mappings().one_or_none()
+
+        if fila is None:
+            raise ValueError(
+                "No se encontro el registro esperado"
+            )
+
+        return dict(fila)
+
+    # =====================================================
+    # 2. CONSULTA DE FUENTES SALARIALES
+    # =====================================================
+
+    def obtener_fuentes(self, id_incapacidad):
+
+        fila = self.db.execute(
+            text("""
+                SELECT
+                    "IdIncapacidadTrabajador",
+                    "IdRegistroPersonal",
+                    "FechaInicio",
+                    "FechaFinal",
+                    "DiasIncapacidad",
+                    "TipoIncapacidad",
+                    "EsProrroga",
+                    "IdIncapacidadEvento"
+                FROM public."IncapacidadTrabajador"
+                WHERE "IdIncapacidadTrabajador" = :id
+                  AND "Activo" = TRUE
+            """),
+            {
+                "id": id_incapacidad
+            }
+        ).mappings().one_or_none()
+
+        if fila is None:
+            raise ValueError(
+                "Incapacidad activa no encontrada"
+            )
+
+        fecha = fila["FechaInicio"]
+
+        salarios = GestionSalarialRepo(
+            self.db
+        ).obtener_salario_por_fecha(
+            fila["IdRegistroPersonal"],
+            fecha
+        )
+
+        if len(salarios) != 1:
+            raise ValueError(
+                "No existe una vigencia salarial unica "
+                "para la fecha de inicio"
+            )
+
+        minimo = self.db.execute(
+            text("""
+                SELECT
+                    "IdParametroSalarioMinimo",
+                    "SalarioMinimo"
+                FROM public."ParametroSalarioMinimo"
+                WHERE :fecha BETWEEN
+                    "FechaDesde" AND "FechaHasta"
+            """),
+            {
+                "fecha": fecha
+            }
+        ).mappings().one_or_none()
+
+        if minimo is None:
+            raise ValueError(
+                "Salario minimo no parametrizado para la fecha"
+            )
+
+        return {
+            "incapacidad": dict(fila),
+            "salario": salarios[0],
+            "minimo": dict(minimo)
+        }
+
+    # =====================================================
+    # 3. BLOQUEO DEL TRABAJADOR
+    # =====================================================
+
+    def bloquear_trabajador(self, id_registro_personal):
+
+        return GestionSalarialRepo(
+            self.db
+        ).bloquear_trabajador(
+            id_registro_personal
+        )
+
+    # =====================================================
+    # 4. BLOQUEO DE LA INCAPACIDAD
+    # =====================================================
+
+    def bloquear_incapacidad(self, id_incapacidad):
+
+        return self._una_fila(
+            """
+                SELECT *
+                FROM public."IncapacidadTrabajador"
+                WHERE "IdIncapacidadTrabajador" = :id
+                  AND "Activo" = TRUE
+                FOR UPDATE
+            """,
+            {
+                "id": id_incapacidad
+            }
+        )
+
+    # =====================================================
+    # 5. CONSULTAR EVENTO
+    # =====================================================
+
+    def obtener_evento(self, id_evento):
+
+        fila = self.db.execute(
+            text("""
+                SELECT *
+                FROM public."IncapacidadEvento"
+                WHERE "IdIncapacidadEvento" = :id
+            """),
+            {
+                "id": id_evento
+            }
+        ).mappings().one_or_none()
+
+        return dict(fila) if fila else None
+
+    # =====================================================
+    # 6. BLOQUEAR EVENTO
+    # =====================================================
+
+    def bloquear_evento(self, id_evento):
+
+        return self._una_fila(
+            """
+                SELECT *
+                FROM public."IncapacidadEvento"
+                WHERE "IdIncapacidadEvento" = :id
+                  AND "Activo" = TRUE
+                FOR UPDATE
+            """,
+            {
+                "id": id_evento
+            }
+        )
+
+    # =====================================================
+    # 7. CREAR EVENTO
+    # =====================================================
+
+    def crear_evento(
+        self,
+        id_registro_personal,
+        id_vinculacion,
+        fecha_inicio,
+        usuario,
+        observacion=None
+    ):
+
+        self.bloquear_trabajador(
+            id_registro_personal
+        )
+
+        if id_vinculacion is not None:
+
+            self._una_fila(
+                """
+                    SELECT "IdVinculacionLaboral"
+                    FROM public."VinculacionLaboral"
+                    WHERE "IdVinculacionLaboral" = :vinculacion
+                      AND "IdRegistroPersonal" = :persona
+                """,
+                {
+                    "vinculacion": id_vinculacion,
+                    "persona": id_registro_personal
+                }
+            )
+
+        return self._una_fila(
+            """
+                INSERT INTO public."IncapacidadEvento" (
+                    "IdRegistroPersonal",
+                    "IdVinculacionLaboral",
+                    "FechaInicioEvento",
+                    "Observacion",
+                    "CreadoPor"
+                )
+                VALUES (
+                    :persona,
+                    :vinculacion,
+                    :fecha,
+                    :observacion,
+                    :usuario
+                )
+                RETURNING *
+            """,
+            {
+                "persona": id_registro_personal,
+                "vinculacion": id_vinculacion,
+                "fecha": fecha_inicio,
+                "observacion": observacion,
+                "usuario": usuario
+            }
+        )
+
+    # =====================================================
+    # 8. CONSULTAR INCAPACIDADES DEL EVENTO
+    # =====================================================
+
+    def obtener_incapacidades_evento(self, id_evento):
+
+        filas = self.db.execute(
+            text("""
+                SELECT
+                    "IdIncapacidadTrabajador",
+                    "IdRegistroPersonal",
+                    "IdIncapacidadEvento",
+                    "FechaInicio",
+                    "FechaFinal",
+                    "DiasIncapacidad",
+                    "TipoIncapacidad",
+                    "EsProrroga",
+                    "Diagnostico",
+                    "Estado"
+                FROM public."IncapacidadTrabajador"
+                WHERE "IdIncapacidadEvento" = :evento
+                  AND "Activo" = TRUE
+                ORDER BY
+                    "FechaInicio",
+                    "IdIncapacidadTrabajador"
+            """),
+            {
+                "evento": id_evento
+            }
+        ).mappings().all()
+
+        return [dict(fila) for fila in filas]
+
+    # =====================================================
+    # 9. ASOCIAR INCAPACIDAD A EVENTO
+    # =====================================================
+
+    def asociar_evento(
+        self,
+        id_incapacidad,
+        id_evento
+    ):
+
+        fuentes = self.obtener_fuentes(
+            id_incapacidad
+        )
+
+        persona = fuentes["incapacidad"][
+            "IdRegistroPersonal"
+        ]
+
+        self.bloquear_trabajador(persona)
+
+        incapacidad = self.bloquear_incapacidad(
+            id_incapacidad
+        )
+
+        evento = self.bloquear_evento(
+            id_evento
+        )
+
+        fuentes = self.obtener_fuentes(
+            id_incapacidad
+        )
+
+        if incapacidad["IdRegistroPersonal"] != persona:
+            raise ValueError(
+                "El trabajador de la incapacidad cambio"
+            )
+
+        if (
+            evento["IdRegistroPersonal"]
+            != persona
+        ):
+            raise ValueError(
+                "El evento pertenece a otro trabajador"
+            )
+
+        if (
+            evento["IdVinculacionLaboral"]
+            != fuentes["salario"]["IdVinculacionLaboral"]
+        ):
+            raise ValueError(
+                "El evento no corresponde al ciclo salarial"
+            )
+
+        actual = incapacidad["IdIncapacidadEvento"]
+
+        if actual is not None:
+
+            if actual == id_evento:
+                return incapacidad
+
+            raise ValueError(
+                "La incapacidad ya pertenece a otro evento"
+            )
+
+        inicio = incapacidad["FechaInicio"]
+        fin = incapacidad["FechaFinal"]
+
+        if inicio < evento["FechaInicioEvento"]:
+            raise ValueError(
+                "La incapacidad es anterior al evento"
+            )
+
+        anteriores = self.obtener_incapacidades_evento(
+            id_evento
+        )
+
+        if not incapacidad["EsProrroga"]:
+
+            if anteriores:
+                raise ValueError(
+                    "El evento ya contiene incapacidades"
+                )
+
+            if inicio != evento["FechaInicioEvento"]:
+                raise ValueError(
+                    "La fecha inicial no coincide con el evento"
+                )
+
+        else:
+
+            if not anteriores:
+                raise ValueError(
+                    "La prorroga requiere una incapacidad previa"
+                )
+
+            if any(
+                fila["FechaFinal"] >= inicio
+                for fila in anteriores
+            ):
+                raise ValueError(
+                    "La prorroga se superpone o altera "
+                    "la secuencia del evento"
+                )
+
+            # Validar toda la secuencia temporal antes de asociar.
+            secuencia = sorted(
+                anteriores,
+                key=lambda fila: (
+                    fila["FechaInicio"], fila["IdIncapacidadTrabajador"]
+                )
+            )
+            if secuencia[0]["FechaInicio"] != evento["FechaInicioEvento"]:
+                raise ValueError("Inicio del evento inconsistente")
+
+            for previa, siguiente in zip(secuencia, secuencia[1:]):
+                if (siguiente["FechaInicio"] - previa["FechaFinal"]).days != 1:
+                    raise ValueError("Las incapacidades anteriores no son consecutivas")
+
+            if (inicio - secuencia[-1]["FechaFinal"]).days != 1:
+                raise ValueError("La prorroga debe iniciar al dia siguiente de la incapacidad anterior")
+
+        # La continuidad clinica sigue pendiente de confirmacion.
+        # La secuencia se revalida al guardar la liquidacion.
+
+        return self._una_fila(
+            """
+                UPDATE public."IncapacidadTrabajador"
+                SET
+                    "IdIncapacidadEvento" = :evento,
+                    "FechaActualizacion" = NOW()
+                WHERE "IdIncapacidadTrabajador" = :id
+                  AND "IdRegistroPersonal" = :persona
+                  AND "IdIncapacidadEvento" IS NULL
+                  AND "Activo" = TRUE
+                RETURNING *
+            """,
+            {
+                "evento": id_evento,
+                "id": id_incapacidad,
+                "persona": persona
+            }
+        )
+
+    # =====================================================
+    # 10. CONSULTAR LIQUIDACION VIGENTE
+    # =====================================================
+
+    def obtener_liquidacion_vigente(
+        self,
+        id_incapacidad
+    ):
+
+        fila = self.db.execute(
+            text("""
+                SELECT *
+                FROM public."IncapacidadLiquidacion"
+                WHERE "IdIncapacidadTrabajador" = :id
+                  AND "Vigente" = TRUE
+            """),
+            {
+                "id": id_incapacidad
+            }
+        ).mappings().one_or_none()
+
+        return dict(fila) if fila else None
+
+    # =====================================================
+    # 11. CONSULTAR DETALLE DE LIQUIDACION
+    # =====================================================
+
+    def obtener_detalle_liquidacion(
+        self,
+        id_liquidacion
+    ):
+
+        filas = self.db.execute(
+            text("""
+                SELECT *
+                FROM public."IncapacidadLiquidacionDetalle"
+                WHERE "IdIncapacidadLiquidacion" = :id
+                ORDER BY "Orden"
+            """),
+            {
+                "id": id_liquidacion
+            }
+        ).mappings().all()
+
+        return [dict(fila) for fila in filas]
+
+    # =====================================================
+    # 12. CONSULTAR HISTORIAL DE LIQUIDACIONES
+    # =====================================================
+
+    def obtener_historial_liquidaciones(
+        self,
+        id_incapacidad
+    ):
+
+        filas = self.db.execute(
+            text("""
+                SELECT *
+                FROM public."IncapacidadLiquidacion"
+                WHERE "IdIncapacidadTrabajador" = :id
+                ORDER BY "Version" DESC
+            """),
+            {
+                "id": id_incapacidad
+            }
+        ).mappings().all()
+
+        return [dict(fila) for fila in filas]
+
+    # =====================================================
+    # 13. VALIDAR INTEGRIDAD FINANCIERA
+    # =====================================================
+
+    def validar_integridad(
+        self,
+        incapacidad,
+        resultado
+    ):
+
+        detalle = resultado["Detalle"]
+
+        if not detalle:
+            raise ValueError(
+                "La liquidacion no contiene detalle"
+            )
+
+        dias = (
+            incapacidad["FechaFinal"]
+            - incapacidad["FechaInicio"]
+        ).days + 1
+
+        if (
+            dias != incapacidad["DiasIncapacidad"]
+            or dias != resultado["DiasTotales"]
+        ):
+            raise ValueError(
+                "Los dias de la liquidacion no coinciden"
+            )
+
+        responsables = {
+            "EMPRESA",
+            "EPS",
+            "ARL",
+            "SIN_RECOBRO"
+        }
+
+        dias_empresa = 0
+        dias_entidad = 0
+        dias_sin_recobro = 0
+
+        valor_empresa = Decimal("0")
+        valor_entidad = Decimal("0")
+
+        anterior = None
+
+        for orden, tramo in enumerate(detalle, 1):
+
+            responsable = tramo["ResponsablePago"]
+            cantidad = tramo["Dias"]
+            valor = tramo["ValorTramo"]
+
+            if responsable not in responsables:
+                raise ValueError(
+                    "Responsable de pago invalido"
+                )
+
+            if (
+                not isinstance(valor, Decimal)
+                or not valor.is_finite()
+                or valor < 0
+            ):
+                raise ValueError(
+                    "Valor de tramo invalido"
+                )
+
+            if (
+                tramo["Orden"] != orden
+                or type(cantidad) is not int
+                or cantidad <= 0
+                or cantidad != (
+                    tramo["FechaHasta"]
+                    - tramo["FechaDesde"]
+                ).days + 1
+                or tramo["DiaAcumuladoDesde"] <= 0
+                or cantidad != (
+                    tramo["DiaAcumuladoHasta"]
+                    - tramo["DiaAcumuladoDesde"]
+                ) + 1
+            ):
+                raise ValueError(
+                    "Detalle de dias inconsistente"
+                )
+
+            if anterior is not None:
+
+                if (
+                    (
+                        tramo["FechaDesde"]
+                        - anterior["FechaHasta"]
+                    ).days != 1
+                    or tramo["DiaAcumuladoDesde"]
+                    != anterior["DiaAcumuladoHasta"] + 1
+                ):
+                    raise ValueError(
+                        "Los tramos no son consecutivos"
+                    )
+
+            if responsable == "EMPRESA":
+
+                dias_empresa += cantidad
+                valor_empresa += valor
+
+            elif responsable in ("EPS", "ARL"):
+
+                dias_entidad += cantidad
+                valor_entidad += valor
+
+            else:
+
+                if (
+                    valor != 0
+                    or tramo["Porcentaje"] != 0
+                    or tramo["ValorDiarioAplicado"] != 0
+                ):
+                    raise ValueError(
+                        "Tramo sin recobro con valor economico"
+                    )
+
+                dias_sin_recobro += cantidad
+
+            anterior = tramo
+
+        if (
+            detalle[0]["FechaDesde"]
+            != incapacidad["FechaInicio"]
+            or detalle[-1]["FechaHasta"]
+            != incapacidad["FechaFinal"]
+        ):
+            raise ValueError(
+                "Las fechas del detalle no coinciden"
+            )
+
+        if (
+            dias_empresa != resultado["DiasEmpresa"]
+            or dias_entidad != resultado["DiasEntidad"]
+            or dias_sin_recobro != resultado["DiasSinRecobro"]
+            or dias_empresa + dias_entidad + dias_sin_recobro
+            != dias
+        ):
+            raise ValueError(
+                "Distribucion de dias inconsistente"
+            )
+
+        if (
+            valor_empresa != resultado["ValorEmpresa"]
+            or valor_entidad != resultado["ValorEntidad"]
+        ):
+            raise ValueError(
+                "Los valores consolidados no coinciden "
+                "con el detalle financiero"
+            )
+
+    # =====================================================
+    # 14. GUARDAR LIQUIDACION INICIAL
+    # =====================================================
+
+    def guardar_liquidacion(
+        self, id_incapacidad, fuentes, resultado, usuario, motivo
+    ):
+        return self._guardar_version(
+            id_incapacidad, fuentes, resultado, usuario, motivo
+        )
+
+    def guardar_reliquidacion(
+        self, id_incapacidad, fuentes, resultado, usuario, motivo,
+        *, id_liquidacion_esperada
+    ):
+        # Preparado para integracion posterior. No autoriza correcciones.
+        if type(id_liquidacion_esperada) is not int or id_liquidacion_esperada <= 0:
+            raise ValueError("Identificador de liquidacion vigente obligatorio")
+        return self._guardar_version(
+            id_incapacidad, fuentes, resultado, usuario, motivo,
+            id_liquidacion_esperada=id_liquidacion_esperada
+        )
+
+    def _guardar_version(
+        self, id_incapacidad, fuentes, resultado, usuario, motivo,
+        *, id_liquidacion_esperada=None
+    ):
+        version_regla = resultado.get("VersionRegla")
+        if not isinstance(version_regla, str) or not version_regla.strip() or version_regla.strip().upper().startswith("SIMULACION"):
+            raise ValueError("No se permite persistir una liquidacion simulada")
+        if version_regla not in VERSIONES_REGLA_AUTORIZADAS:
+            raise ValueError("Version de reglas financieras no autorizada")
+
+        persona = fuentes["incapacidad"][
+            "IdRegistroPersonal"
+        ]
+
+        self.bloquear_trabajador(persona)
+
+        incapacidad = self.bloquear_incapacidad(
+            id_incapacidad
+        )
+
+        if incapacidad["IdRegistroPersonal"] != persona:
+            raise ValueError(
+                "El trabajador de la incapacidad cambio"
+            )
+
+        if incapacidad["IdIncapacidadEvento"] is None:
+            raise ValueError(
+                "La incapacidad no tiene evento asociado"
+            )
+
+        evento = self.bloquear_evento(
+            incapacidad["IdIncapacidadEvento"]
+        )
+
+        actuales = self.obtener_fuentes(
+            id_incapacidad
+        )
+
+        if actuales != fuentes:
+            raise ValueError(
+                "Las fuentes cambiaron durante el calculo"
+            )
+
+        salario = actuales["salario"]
+        minimo = actuales["minimo"]
+
+        if (
+            evento["IdRegistroPersonal"] != persona
+            or salario["IdRegistroPersonal"] != persona
+            or evento["IdVinculacionLaboral"]
+            != salario["IdVinculacionLaboral"]
+        ):
+            raise ValueError(
+                "Evento o salario incompatible con trabajador"
+            )
+
+        estado = str(incapacidad["Estado"] or "").strip().upper()
+        if id_liquidacion_esperada is None and estado != "REGISTRADA":
+            raise ValueError("Liquidacion inicial requiere incapacidad registrada")
+
+        historial = self.obtener_historial_liquidaciones(id_incapacidad)
+        version = 1
+        if id_liquidacion_esperada is None:
+            if historial:
+                raise ValueError("La incapacidad ya tiene historial de liquidacion")
+        else:
+            vigente = self.obtener_liquidacion_vigente(id_incapacidad)
+            if not vigente or vigente["IdIncapacidadLiquidacion"] != id_liquidacion_esperada:
+                raise ValueError("La liquidacion vigente cambio")
+            if str(incapacidad["Estado"] or "").strip().upper() != "APROBADA":
+                raise ValueError("Reliquidacion fuera del estado permitido")
+            if any(incapacidad.get(c) is not None for c in (
+                "NumeroRadicado", "FechaRadicacion", "FechaPago", "ValorPagado"
+            )):
+                raise ValueError("Reliquidacion con radicacion o pago pendiente de politica")
+            corte = self.db.execute(text('''
+                SELECT 1 FROM public."CorteSinergyIncapacidadDetalle"
+                WHERE "IdIncapacidadTrabajador" = :id AND "Activo" = TRUE
+                LIMIT 1
+            '''), {"id": id_incapacidad}).first()
+            if corte:
+                raise ValueError("Reliquidacion de incapacidad exportada no habilitada")
+            if any(f["IdIncapacidadTrabajador"] != id_incapacidad
+                   and f["FechaInicio"] >= incapacidad["FechaInicio"]
+                   for f in self.obtener_incapacidades_evento(evento["IdIncapacidadEvento"])):
+                raise ValueError("Reliquidacion con incapacidades posteriores no habilitada")
+            version = max(f["Version"] for f in historial) + 1
+
+        if not isinstance(usuario, str) or not usuario.strip():
+            raise ValueError(
+                "Usuario de liquidacion obligatorio"
+            )
+
+        if not isinstance(motivo, str) or not motivo.strip():
+            raise ValueError(
+                "Motivo de liquidacion obligatorio"
+            )
+
+        self.validar_integridad(
+            incapacidad,
+            resultado
+        )
+
+        # Revalidar la secuencia bajo los bloqueos ya adquiridos.
+        # Importacion local para evitar dependencia circular al cargar modulos.
+        from services.liquidacion_incapacidades_service import (
+            LiquidacionIncapacidadesService,
+        )
+        servicio = LiquidacionIncapacidadesService(self.db)
+        servicio.repo = self
+        servicio.validar_fuentes(actuales)
+        dias_previos = servicio.obtener_dias_previos(actuales)
+        if resultado["Detalle"][0]["DiaAcumuladoDesde"] != dias_previos + 1:
+            raise ValueError("Dias acumulados incompatibles con el evento")
+        # La continuidad clinica y las reglas definitivas siguen pendientes.
+
+        with self.db.begin_nested():
+
+            if id_liquidacion_esperada is not None:
+                self._una_fila(
+                    '''
+                    UPDATE public."IncapacidadLiquidacion"
+                    SET "Vigente" = FALSE
+                    WHERE "IdIncapacidadLiquidacion" = :id
+                      AND "IdIncapacidadTrabajador" = :incapacidad
+                      AND "Vigente" = TRUE
+                    RETURNING "IdIncapacidadLiquidacion"
+                    ''',
+                    {"id": id_liquidacion_esperada, "incapacidad": id_incapacidad}
+                )
+
+            liquidacion = self._una_fila(
+                """
+                    INSERT INTO public."IncapacidadLiquidacion" (
+                        "IdIncapacidadTrabajador",
+                        "IdHistorialSalario",
+                        "IdParametroSalarioMinimo",
+                        "Version",
+                        "Vigente",
+                        "FechaReferenciaSalarial",
+                        "FechaInicio",
+                        "FechaFinal",
+                        "SalarioBasico",
+                        "SalarioMinimo",
+                        "FuenteSalario",
+                        "DiasTotales",
+                        "DiasEmpresa",
+                        "DiasEntidad",
+                        "DiasSinRecobro",
+                        "ValorEmpresa",
+                        "ValorEntidad",
+                        "VersionRegla",
+                        "MotivoLiquidacion",
+                        "CreadoPor"
+                    )
+                    VALUES (
+                        :incapacidad,
+                        :historial,
+                        :parametro,
+                        :version,
+                        TRUE,
+                        :inicio,
+                        :inicio,
+                        :fin,
+                        :salario,
+                        :minimo,
+                        :fuente,
+                        :dias_totales,
+                        :dias_empresa,
+                        :dias_entidad,
+                        :dias_sin_recobro,
+                        :valor_empresa,
+                        :valor_entidad,
+                        :version_regla,
+                        :motivo,
+                        :usuario
+                    )
+                    RETURNING *
+                """,
+                {
+                    "incapacidad": id_incapacidad,
+                    "version": version,
+                    "historial": salario["IdHistorialSalario"],
+                    "parametro": minimo["IdParametroSalarioMinimo"],
+                    "inicio": incapacidad["FechaInicio"],
+                    "fin": incapacidad["FechaFinal"],
+                    "salario": salario["SalarioBasico"],
+                    "minimo": minimo["SalarioMinimo"],
+                    "fuente": salario["FuenteSalario"],
+                    "dias_totales": resultado["DiasTotales"],
+                    "dias_empresa": resultado["DiasEmpresa"],
+                    "dias_entidad": resultado["DiasEntidad"],
+                    "dias_sin_recobro": resultado["DiasSinRecobro"],
+                    "valor_empresa": resultado["ValorEmpresa"],
+                    "valor_entidad": resultado["ValorEntidad"],
+                    "version_regla": version_regla,
+                    "motivo": motivo,
+                    "usuario": usuario
+                }
+            )
+
+            for tramo in resultado["Detalle"]:
+
+                self._guardar_detalle(
+                    liquidacion["IdIncapacidadLiquidacion"],
+                    tramo
+                )
+
+        return liquidacion
+
+    # =====================================================
+    # 15. GUARDAR DETALLE POR TRAMOS
+    # =====================================================
+
+    def guardar_detalle(self, *args, **kwargs):
+        raise ValueError("El detalle solo se guarda dentro de una liquidacion")
+
+    def _guardar_detalle(
+        self,
+        id_liquidacion,
+        tramo
+    ):
+
+        return self._una_fila(
+            """
+                INSERT INTO public."IncapacidadLiquidacionDetalle" (
+                    "IdIncapacidadLiquidacion",
+                    "Orden",
+                    "FechaDesde",
+                    "FechaHasta",
+                    "Dias",
+                    "DiaAcumuladoDesde",
+                    "DiaAcumuladoHasta",
+                    "ResponsablePago",
+                    "Porcentaje",
+                    "SalarioDiario",
+                    "SalarioMinimoDiario",
+                    "ValorDiarioAplicado",
+                    "AplicaPisoMinimo",
+                    "ValorTramo",
+                    "Observacion"
+                )
+                VALUES (
+                    :liquidacion,
+                    :orden,
+                    :desde,
+                    :hasta,
+                    :dias,
+                    :acumulado_desde,
+                    :acumulado_hasta,
+                    :responsable,
+                    :porcentaje,
+                    :salario_diario,
+                    :minimo_diario,
+                    :valor_diario,
+                    :piso,
+                    :valor,
+                    :observacion
+                )
+                RETURNING *
+            """,
+            {
+                "liquidacion": id_liquidacion,
+                "orden": tramo["Orden"],
+                "desde": tramo["FechaDesde"],
+                "hasta": tramo["FechaHasta"],
+                "dias": tramo["Dias"],
+                "acumulado_desde": tramo["DiaAcumuladoDesde"],
+                "acumulado_hasta": tramo["DiaAcumuladoHasta"],
+                "responsable": tramo["ResponsablePago"],
+                "porcentaje": tramo["Porcentaje"],
+                "salario_diario": tramo["SalarioDiario"],
+                "minimo_diario": tramo["SalarioMinimoDiario"],
+                "valor_diario": tramo["ValorDiarioAplicado"],
+                "piso": tramo["AplicaPisoMinimo"],
+                "valor": tramo["ValorTramo"],
+                "observacion": tramo.get("Observacion")
+            }
+        )

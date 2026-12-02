@@ -81,7 +81,7 @@ def _obtener_rol_actual(usuario):
                     "nombre_rol",
                 )
 
-            if valor in ROLES_NOMINA_PERMITIDOS:
+            if valor in ROLES_NOMINA_PERMITIDOS or valor == "Super Administrador":
                 return valor
 
     return ""
@@ -105,6 +105,16 @@ def validar_acceso_nomina(
         )
 
     return usuario_actual
+
+
+def validar_acceso_consulta_salarial(
+    usuario_actual=Depends(get_current_user),
+):
+    rol = _obtener_rol_actual(usuario_actual)
+    if rol == "Super Administrador" and 5 in usuario_actual.get("roles_ids", []):
+        return usuario_actual
+
+    return validar_acceso_nomina(usuario_actual)
 
 
 def _leer_archivo(archivo: UploadFile):
@@ -189,7 +199,7 @@ def historial_cargas(
     limite: int = 50,
     desplazamiento: int = 0,
     db: Session = Depends(get_db),
-    usuario_actual=Depends(validar_acceso_nomina),
+    usuario_actual=Depends(validar_acceso_consulta_salarial),
 ):
     try:
         return GestionSalarialService(db).repo.listar_cargas(
@@ -203,7 +213,7 @@ def historial_cargas(
 def detalle_carga(
     id_carga: int,
     db: Session = Depends(get_db),
-    usuario_actual=Depends(validar_acceso_nomina),
+    usuario_actual=Depends(validar_acceso_consulta_salarial),
 ):
     repo = GestionSalarialService(db).repo
     carga = repo.obtener_carga(id_carga)
@@ -225,7 +235,7 @@ def _obtener_original(repo, id_carga):
 def inconsistencias_carga(
     id_carga: int,
     db: Session = Depends(get_db),
-    usuario_actual=Depends(validar_acceso_nomina),
+    usuario_actual=Depends(validar_acceso_consulta_salarial),
 ):
     repo = GestionSalarialService(db).repo
     carga = _obtener_original(repo, id_carga)
@@ -241,7 +251,7 @@ def inconsistencias_carga(
 def descargar_inconsistencias(
     id_carga: int,
     db: Session = Depends(get_db),
-    usuario_actual=Depends(validar_acceso_nomina),
+    usuario_actual=Depends(validar_acceso_consulta_salarial),
 ):
     resultado = inconsistencias_carga(id_carga, db, usuario_actual)
     libro = Workbook()
@@ -349,7 +359,7 @@ def aplicar_correccion_salarial(
         db.rollback()
 
 
-# GS-10: endpoints individuales con el mismo control de acceso de Nómina.
+# GS-10: consulta para Nómina y SuperAdmin; gestión exclusiva de Nómina.
 from pydantic import BaseModel, Field
 from decimal import Decimal
 
@@ -364,7 +374,7 @@ class ActualizacionSalarialIndividual(BaseModel):
 @router.get("/trabajadores")
 def buscar_trabajadores(consulta: str, limite: int = 30,
                          db: Session = Depends(get_db),
-                         usuario_actual=Depends(validar_acceso_nomina)):
+                         usuario_actual=Depends(validar_acceso_consulta_salarial)):
     try:
         return GestionSalarialService(db).buscar_trabajadores_individual(consulta, limite)
     except ValueError as exc:
@@ -375,7 +385,7 @@ def buscar_trabajadores(consulta: str, limite: int = 30,
 
 @router.get("/trabajadores/{persona}/historial")
 def historial_trabajador(persona: int, db: Session = Depends(get_db),
-                         usuario_actual=Depends(validar_acceso_nomina)):
+                         usuario_actual=Depends(validar_acceso_consulta_salarial)):
     try:
         return GestionSalarialService(db).consultar_trabajador_individual(persona)
     except LookupError as exc:

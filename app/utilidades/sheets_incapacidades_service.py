@@ -152,6 +152,101 @@ def obtener_datos_incapacidad(
     ).mappings().first()
 
 
+# INC-04.5.D.1: consulta preparada, deliberadamente no conectada
+# al sincronizador. No publicar columnas financieras hasta autorizacion.
+def obtener_liquidacion_para_google_sheets(db: Session, id_incapacidad: int):
+    """Lee exclusivamente la version vigente; no calcula ni escribe."""
+    from repositories.incapacidad_liquidacion_repo import (
+        VERSIONES_REGLA_AUTORIZADAS,
+    )
+
+    fila = db.execute(text("""
+        SELECT l."IdIncapacidadTrabajador", l."IdIncapacidadLiquidacion", l."Version",
+               l."VersionRegla", l."FechaInicio", l."FechaFinal",
+               l."DiasTotales", l."DiasEmpresa", l."DiasEntidad",
+               l."DiasSinRecobro", l."ValorEmpresa", l."ValorEntidad",
+               i."ValorPagado"
+        FROM public."IncapacidadLiquidacion" l
+        INNER JOIN public."IncapacidadTrabajador" i
+            ON i."IdIncapacidadTrabajador" = l."IdIncapacidadTrabajador"
+        WHERE l."IdIncapacidadTrabajador" = :id
+          AND l."Vigente" = TRUE AND i."Activo" = TRUE
+    """), {"id": id_incapacidad}).mappings().one_or_none()
+
+    if fila is None:
+        return None
+    version = fila["VersionRegla"]
+    if (not version or version.strip().upper().startswith("SIMULACION")
+            or version not in VERSIONES_REGLA_AUTORIZADAS):
+        raise ValueError("Liquidacion no autorizada para Google Sheets")
+    return dict(fila)
+
+
+# INC-04.5.D.2: configuracion cerrada hasta autorizacion de Nomina.
+# No habilitar sin validar reglas, migracion y politica de datos manuales.
+POLITICA_FINANCIERA_SHEETS = None
+
+
+def construir_columnas_financieras(datos, liquidacion, *, politica):
+    """Mapeo puro. No consulta servicios externos ni modifica registros."""
+    from repositories.incapacidad_liquidacion_repo import (
+        VERSIONES_REGLA_AUTORIZADAS,
+    )
+
+    if politica is None:
+        return {}
+    if liquidacion is None:
+        return {}  # No reemplazar datos manuales por ceros o blancos.
+    version = liquidacion["VersionRegla"]
+    if (not isinstance(version, str)
+            or version.strip().upper().startswith("SIMULACION")
+            or version not in VERSIONES_REGLA_AUTORIZADAS):
+        raise ValueError("Liquidacion no autorizada para Google Sheets")
+    for campo in ("IdIncapacidadTrabajador", "FechaInicio", "FechaFinal", "ValorPagado"):
+        if datos[campo] != liquidacion[campo]:
+            raise ValueError("Datos de incapacidad y liquidacion inconsistentes")
+    dias = [liquidacion[c] for c in ("DiasEmpresa", "DiasEntidad", "DiasSinRecobro")]
+    if (any(type(d) is not int or d < 0 for d in dias)
+            or sum(dias) != liquidacion["DiasTotales"]
+            or sum(dias) != datos["DiasIncapacidad"]
+            or sum(dias) != (datos["FechaFinal"] - datos["FechaInicio"]).days + 1):
+        raise ValueError("Dias financieros inconsistentes")
+    empresa, entidad = (liquidacion[c] for c in ("ValorEmpresa", "ValorEntidad"))
+    pagado = datos["ValorPagado"]
+    for valor in (empresa, entidad) + (() if pagado is None else (pagado,)):
+        if not isinstance(valor, Decimal) or not valor.is_finite() or valor < 0:
+            raise ValueError("Valor financiero invalido")
+
+    # INC-04.9: J y S sin pago confirmadas por Nomina.
+    # Mes y diferencia negativa siguen pendientes de confirmacion.
+    mes = politica["mes"]
+    dias_j = politica["dias_j"]
+    sin_pago = politica["sin_pago"]
+    negativos = politica["diferencia_negativa"]
+    if (mes not in ("NUMERO", "NOMBRE")
+            or dias_j != "ENTIDAD"
+            or sin_pago != "VACIO"
+            or type(negativos) is not bool):
+        raise ValueError("Politica financiera Sheets invalida")
+    meses = ("ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
+             "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE")
+    numero_mes = datos["FechaInicio"].month
+    if pagado is None:
+        diferencia = ""
+    else:
+        diferencia = entidad - pagado
+        if diferencia < 0 and not negativos:
+            diferencia = Decimal("0")
+    return {
+        "B": numero_mes if mes == "NUMERO" else meses[numero_mes - 1],
+        "I": _formatear_valor(entidad),
+        "J": dias[1],
+        "K": _formatear_valor(empresa),
+        "L": dias[0],
+        "S": _formatear_valor(diferencia),
+    }
+
+
 def construir_datos_google_sheets(datos) -> dict:
     fecha_inicio = datos["FechaInicio"]
 

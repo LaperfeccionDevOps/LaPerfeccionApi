@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 from infrastructure.db.deps import get_db
 from infrastructure.security.auth_dependencies import get_current_user
 from services.email_service import enviar_correo_sin_adjunto
+from services.calculo_incapacidades_service import Reglas
+from services.liquidacion_incapacidades_service import LiquidacionIncapacidadesService
 from utilidades.cola_incapacidades_service import encolar_incapacidad
 
 
@@ -24,6 +26,10 @@ router = APIRouter(
     prefix="/api/nomina-incapacidades",
     tags=["Nómina - Incapacidades"],
 )
+
+
+# INC-04.9.6.B: no activar hasta completar la integracion definitiva.
+INTEGRACION_FINANCIERA_APROBACION_HABILITADA = False
 
 
 ROLES_NOMINA_PERMITIDOS = {
@@ -244,6 +250,19 @@ def _validar_acceso_nomina(usuario_actual) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tiene permisos para gestionar incapacidades de Nómina.",
+        )
+
+
+def _validar_gestion_nomina(usuario_actual) -> None:
+    _validar_acceso_nomina(usuario_actual)
+    roles_ids = _obtener_valor_usuario(usuario_actual, "roles_ids") or []
+    if (
+        _obtener_rol_actual(usuario_actual) == "Super Administrador"
+        or any(str(rol_id) == "5" for rol_id in roles_ids)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super Administrador tiene acceso de solo consulta a incapacidades.",
         )
 
 
@@ -1258,7 +1277,7 @@ def confirmar_cargue_corte_sinergy(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     if payload.confirmar is not True:
         raise HTTPException(
@@ -1365,7 +1384,7 @@ def descargar_excel_incapacidades_aprobadas(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     if (
         fecha_inicio is not None
@@ -2091,7 +2110,7 @@ def actualizar_tipo_incapacidad_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     tipo_incapacidad = str(payload.tipo_incapacidad or "").strip().upper()
     descripcion_tipo = TIPOS_INCAPACIDAD_NOMINA.get(tipo_incapacidad)
@@ -2186,7 +2205,7 @@ def actualizar_datos_incapacidad_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     tipo_incapacidad = str(
         payload.tipo_incapacidad or ""
@@ -2364,13 +2383,74 @@ def actualizar_datos_incapacidad_nomina(
     }
 
 
+# INC-04.5.C.3: consultas financieras de solo lectura, exclusivamente QA.
+def _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad):
+    _validar_acceso_nomina(usuario_actual)
+    if db.execute(text("SELECT current_database()")).scalar_one() != "LA_PERFECCION_QA":
+        raise HTTPException(status_code=403, detail="Consulta financiera habilitada solo en QA")
+    existe = db.execute(text('''
+        SELECT 1 FROM public."IncapacidadTrabajador"
+        WHERE "IdIncapacidadTrabajador" = :id AND "Activo" = TRUE
+          AND UPPER(COALESCE("Estado", '')) <> 'BORRADOR'
+    '''), {"id": id_incapacidad}).first()
+    if existe is None:
+        raise HTTPException(status_code=404, detail="Incapacidad activa no encontrada")
+
+
+@router.get("/{id_incapacidad}/liquidacion")
+def consultar_liquidacion_nomina(
+    id_incapacidad: int,
+    db: Session = Depends(get_db),
+    usuario_actual=Depends(get_current_user),
+):
+    _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+    return {"LiquidacionVigente": LiquidacionIncapacidadesService(db).consultar_liquidacion(id_incapacidad)}
+
+
+@router.get("/{id_incapacidad}/liquidaciones/historial")
+def consultar_historial_liquidaciones_nomina(
+    id_incapacidad: int,
+    db: Session = Depends(get_db),
+    usuario_actual=Depends(get_current_user),
+):
+    _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+    return {"Historial": LiquidacionIncapacidadesService(db).consultar_historial(id_incapacidad)}
+
+
+@router.get("/{id_incapacidad}/liquidacion/simular")
+def simular_liquidacion_nomina(
+    id_incapacidad: int,
+    db: Session = Depends(get_db),
+    usuario_actual=Depends(get_current_user),
+):
+    _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+    # Escenario de pruebas, NO constituye una politica aprobada por Nomina.
+    reglas = Reglas(
+        tasa_eps=Decimal("0.6667"),
+        piso_al_50=True,
+        redondeo="TRAMO",
+        version="SIMULACION-INC04-V1",
+    )
+    try:
+        resultado = LiquidacionIncapacidadesService(db).simular(id_incapacidad, reglas)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    resultado["Advertencia"] = "Simulacion QA no autorizada para pagos ni recobros"
+    resultado["ParametrosSimulacion"] = {
+        "TasaEPS": str(reglas.tasa_eps),
+        "PisoAl50": reglas.piso_al_50,
+        "Redondeo": reglas.redondeo,
+    }
+    return resultado
+
+
 @router.put("/{id_incapacidad}/aprobar")
 def aprobar_incapacidad_nomina(
     id_incapacidad: int,
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     usuario_gestion = _obtener_usuario_gestion(usuario_actual)
 
@@ -2397,20 +2477,51 @@ def aprobar_incapacidad_nomina(
         """
     )
 
-    fila = db.execute(
-        consulta,
-        {
-            "id_incapacidad": id_incapacidad,
-            "usuario_gestion": usuario_gestion,
-        },
-    ).mappings().first()
+    # INC-04.9.6.B: punto de integracion financiera, cerrado por defecto.
+    # La prevalidacion no sustituye la persistencia definitiva.
+    try:
+        if INTEGRACION_FINANCIERA_APROBACION_HABILITADA:
+            _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+            reglas = Reglas(
+                tasa_eps=Decimal("0.6667"),
+                piso_al_50=True,
+                redondeo="TRAMO",
+                version="SIMULACION-INC04-V1",
+            )
+            try:
+                LiquidacionIncapacidadesService(db).preparar_liquidacion_para_aprobacion(
+                    id_incapacidad, reglas
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # Bloqueo incondicional hasta implementar y autorizar persistencia.
+            raise HTTPException(
+                status_code=409,
+                detail="Aprobacion financiera definitiva no habilitada.",
+            )
 
-    if not fila:
+        fila = db.execute(
+            consulta,
+            {
+                "id_incapacidad": id_incapacidad,
+                "usuario_gestion": usuario_gestion,
+            },
+        ).mappings().first()
+
+        if not fila:
+            _resolver_incapacidad_no_actualizada(db, id_incapacidad)
+
+        encolar_incapacidad(db, id_incapacidad)
+        db.commit()
+    except HTTPException:
         db.rollback()
-        _resolver_incapacidad_no_actualizada(db, id_incapacidad)
-
-    encolar_incapacidad(db, id_incapacidad)
-    db.commit()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No fue posible aprobar la incapacidad. La transacción fue revertida.",
+        ) from exc
 
     correo_enviado, detalle_correo = _enviar_notificacion_gestion(
         db=db,
@@ -2441,7 +2552,7 @@ def rechazar_incapacidad_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     observacion = payload.observacion.strip()
 
@@ -2562,7 +2673,7 @@ def marcar_pendiente_radicacion_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
     raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
         detail="Registre el número y la fecha de radicación mediante la opción Radicar incapacidad.",
@@ -2575,7 +2686,7 @@ def marcar_sin_recobro_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     consulta = text(
         """
@@ -2663,7 +2774,7 @@ def radicar_incapacidad_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     numero_radicado = payload.numero_radicado.strip()
 
@@ -2765,7 +2876,7 @@ def negar_incapacidad_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     causal_negacion = payload.causal_negacion.strip()
 
@@ -2875,7 +2986,7 @@ def marcar_en_proceso_pago_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     consulta = text(
         """
@@ -2978,7 +3089,7 @@ def pagar_incapacidad_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_acceso_nomina(usuario_actual)
+    _validar_gestion_nomina(usuario_actual)
 
     valor_pagado = payload.valor_pagado.quantize(
         Decimal("0.01")
