@@ -14,6 +14,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from infrastructure.db.deps import get_db
+from repositories.gestion_salarial_repo import GestionSalarialRepo
 
 from utilidades.reporte_synergy_excel import (
     consultar_datos_reporte_synergy,
@@ -1046,6 +1047,19 @@ def finalizar_retiro_nomina(
                     ),
                 )
 
+        if id_vinculacion_laboral is None:
+            ciclo_abierto = db.execute(text("""
+                SELECT "IdVinculacionLaboral"
+                FROM public."VinculacionLaboral"
+                WHERE "IdRegistroPersonal" = :persona
+                  AND "EstadoVinculacion" IN ('ACTIVO', 'EN_PROCESO')
+                LIMIT 1;
+            """), {"persona": retiro["IdRegistroPersonal"]}).first()
+            if ciclo_abierto is not None:
+                raise HTTPException(status_code=409, detail=(
+                    "El retiro no identifica el ciclo laboral abierto. Requiere revisión."
+                ))
+
         query_update_retiro = text("""
             UPDATE public."RetiroLaboral"
             SET
@@ -1125,6 +1139,17 @@ def finalizar_retiro_nomina(
                         "asociado. La finalización del retiro fue revertida."
                     ),
                 )
+
+        # GS-10: cerrar la vigencia salarial en la misma transacción.
+        # RegistroPersonal permanece bloqueado desde la consulta inicial.
+        try:
+            GestionSalarialRepo(db).cerrar_historial_por_retiro(
+                retiro["IdRegistroPersonal"],
+                id_vinculacion_laboral,
+                retiro["FechaRetiro"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         db.commit()
 

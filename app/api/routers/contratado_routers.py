@@ -4,6 +4,9 @@ from sqlalchemy import text
 from infrastructure.db.deps import get_db
 from pydantic import BaseModel
 from datetime import datetime, timedelta
+from decimal import Decimal
+from infrastructure.security.auth_dependencies import get_current_user
+from repositories.gestion_salarial_repo import GestionSalarialRepo
 import traceback
 import logging
 
@@ -197,7 +200,11 @@ def _asegurar_vinculacion_antes_de_contratar(
 
 
 @router.put("/contratado")
-def marcar_contratado(payload: ContratadoUpdate, db: Session = Depends(get_db)):
+def marcar_contratado(
+    payload: ContratadoUpdate,
+    db: Session = Depends(get_db),
+    usuario_actual=Depends(get_current_user),
+):
     try:
         logger.info("=== INICIO /api/contratado ===")
         logger.info(f"IdRegistroPersonal: {payload.IdRegistroPersonal}")
@@ -426,6 +433,79 @@ def marcar_contratado(payload: ContratadoUpdate, db: Session = Depends(get_db)):
                 "No existe ciclo NUEVO/REINTEGRO EN_PROCESO para activar. "
                 "Se conserva compatibilidad con registros históricos."
             )
+
+        # GS-10.3: historial inicial exclusivamente para nuevas contrataciones.
+        # RegistroPersonal ya está bloqueado dentro de esta transacción.
+        if (
+            estado_anterior == 24
+            and ciclo_activado
+            and ciclo_activado["TipoVinculacion"] == "NUEVO"
+            and ciclo_activado["NumeroCiclo"] == 1
+        ):
+            fecha_ingreso = ciclo_activado["FechaIngreso"]
+            salario = ciclo_activado["Salario"]
+            if isinstance(fecha_ingreso, datetime):
+                fecha_ingreso = fecha_ingreso.date()
+            if (
+                fecha_ingreso is None
+                or salario is None
+                or not Decimal(str(salario)).is_finite()
+                or Decimal(str(salario)) <= 0
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="La contratación no tiene salario o fecha de ingreso válidos.",
+                )
+
+            repo_salarial = GestionSalarialRepo(db)
+            historial = repo_salarial.obtener_historial_salarial(
+                payload.IdRegistroPersonal
+            )
+            if historial:
+                # No sobrescribir ni extender vigencias preexistentes.
+                if not any(
+                    h["IdVinculacionLaboral"] == ciclo_activado["IdVinculacionLaboral"]
+                    and h["FechaDesde"] == fecha_ingreso
+                    and h["SalarioBasico"] == Decimal(str(salario))
+                    and h["FuenteSalario"] == "CONTRATACION"
+                    for h in historial
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Existe historial salarial previo incompatible. Requiere revisión de Nómina.",
+                    )
+            else:
+                repo_salarial.registrar_historial_salarial(
+                    payload.IdRegistroPersonal,
+                    ciclo_activado["IdVinculacionLaboral"],
+                    Decimal(str(salario)),
+                    fecha_ingreso,
+                    "CONTRATACION",
+                    "Salario inicial de contratación",
+                    usuario_actual["usuario"].NombreUsuario,
+                )
+
+        # GS-10.4: historial independiente para cada reintegro confirmado.
+        if ciclo_activado and ciclo_activado["TipoVinculacion"] == "REINTEGRO":
+            if estado_anterior != 24:
+                raise HTTPException(status_code=409, detail="El reintegro debe confirmarse desde Contratación.")
+            fecha_ingreso = ciclo_activado["FechaIngreso"]
+            salario = ciclo_activado["Salario"]
+            if isinstance(fecha_ingreso, datetime):
+                fecha_ingreso = fecha_ingreso.date()
+            if (fecha_ingreso is None or salario is None
+                    or not Decimal(str(salario)).is_finite()
+                    or Decimal(str(salario)) <= 0):
+                raise HTTPException(status_code=409, detail="El reintegro no tiene salario o fecha válidos.")
+            try:
+                GestionSalarialRepo(db).registrar_historial_reintegro(
+                    payload.IdRegistroPersonal,
+                    ciclo_activado["IdVinculacionLaboral"],
+                    Decimal(str(salario)), fecha_ingreso,
+                    usuario_actual["usuario"].NombreUsuario,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         # UPDATE de RegistroPersonal, INSERT del historial y, cuando aplica,
         # consolidación/activación del ciclo laboral quedan confirmados juntos

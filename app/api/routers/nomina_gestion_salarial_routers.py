@@ -347,3 +347,69 @@ def aplicar_correccion_salarial(
         raise HTTPException(409, "Corrección no aplicada. Revise los datos.")
     finally:
         db.rollback()
+
+
+# GS-10: endpoints individuales con el mismo control de acceso de Nómina.
+from pydantic import BaseModel, Field
+from decimal import Decimal
+
+
+class ActualizacionSalarialIndividual(BaseModel):
+    SalarioNuevo: Decimal
+    SalarioEsperado: Decimal
+    FechaVigencia: date
+    MotivoCambio: str = Field(min_length=1, max_length=1000)
+
+
+@router.get("/trabajadores")
+def buscar_trabajadores(consulta: str, limite: int = 30,
+                         db: Session = Depends(get_db),
+                         usuario_actual=Depends(validar_acceso_nomina)):
+    try:
+        return GestionSalarialService(db).buscar_trabajadores_individual(consulta, limite)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        db.rollback()
+
+
+@router.get("/trabajadores/{persona}/historial")
+def historial_trabajador(persona: int, db: Session = Depends(get_db),
+                         usuario_actual=Depends(validar_acceso_nomina)):
+    try:
+        return GestionSalarialService(db).consultar_trabajador_individual(persona)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    finally:
+        db.rollback()
+
+
+@router.post("/trabajadores/{persona}/validar-actualizacion")
+def validar_actualizacion_individual(persona: int, payload: ActualizacionSalarialIndividual,
+                                      db: Session = Depends(get_db),
+                                      usuario_actual=Depends(validar_acceso_nomina)):
+    try:
+        return GestionSalarialService(db).validar_individual(persona, payload.SalarioNuevo,
+            payload.FechaVigencia, payload.MotivoCambio, payload.SalarioEsperado)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        db.rollback()
+
+
+@router.post("/trabajadores/{persona}/actualizar")
+def actualizar_individual(persona: int, payload: ActualizacionSalarialIndividual,
+                           db: Session = Depends(get_db),
+                           usuario_actual=Depends(validar_acceso_nomina)):
+    try:
+        return GestionSalarialService(db).aplicar_individual(persona, payload.SalarioNuevo,
+            payload.FechaVigencia, payload.MotivoCambio, payload.SalarioEsperado,
+            usuario_actual["usuario"].NombreUsuario)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    finally:
+        db.rollback()

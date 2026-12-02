@@ -276,6 +276,111 @@ class GestionSalarialRepo:
             RETURNING "IdHistorialSalario", "FechaHasta"
         ''', dict(id=id_historial, persona=id_registro_personal, fecha=fecha_vigencia))
 
+    def cerrar_historial_por_retiro(
+        self, id_registro_personal, id_vinculacion, fecha_retiro
+    ):
+        # El llamador mantiene bloqueado RegistroPersonal.
+        historial = self.obtener_historial_vigente_bloqueado(id_registro_personal)
+        filas = self.obtener_historial_salarial(id_registro_personal)
+        if not filas:
+            return None
+        if fecha_retiro is None:
+            raise ValueError("El retiro no tiene fecha efectiva.")
+
+        if historial is not None:
+            ciclo_historial = historial["IdVinculacionLaboral"]
+            if ciclo_historial != id_vinculacion:
+                # Solo admitir un historial legacy sin ciclo cuando existe
+                # un único ciclo inicial y su fecha acredita la pertenencia.
+                compatible = False
+                if ciclo_historial is None and id_vinculacion is not None:
+                    ciclos = self.db.execute(text('''
+                        SELECT "IdVinculacionLaboral", "NumeroCiclo", "FechaIngreso"
+                        FROM public."VinculacionLaboral"
+                        WHERE "IdRegistroPersonal" = :persona
+                        FOR UPDATE
+                    '''), {"persona": id_registro_personal}).mappings().all()
+                    compatible = (
+                        len(ciclos) == 1
+                        and ciclos[0]["IdVinculacionLaboral"] == id_vinculacion
+                        and ciclos[0]["NumeroCiclo"] == 1
+                        and ciclos[0]["FechaIngreso"] is not None
+                        and ciclos[0]["FechaIngreso"] <= historial["FechaDesde"]
+                    )
+                if not compatible:
+                    raise ValueError(
+                        "El historial salarial abierto no corresponde al ciclo del retiro."
+                    )
+            if fecha_retiro < historial["FechaDesde"]:
+                raise ValueError(
+                    "La fecha de retiro es anterior a la vigencia salarial o no existe."
+                )
+
+        # No recortar ni borrar vigencias cerradas automáticamente.
+        if any(h["FechaHasta"] is not None and h["FechaHasta"] > fecha_retiro
+               for h in filas):
+            raise ValueError("Existen vigencias salariales cerradas posteriores al retiro.")
+        if historial is None:
+            return None
+
+        return self._ejecutar_una_fila('''
+            UPDATE public."HistorialSalarioTrabajador"
+            SET "FechaHasta" = CAST(:fecha AS date)
+            WHERE "IdHistorialSalario" = :id
+              AND "IdRegistroPersonal" = :persona
+              AND "IdVinculacionLaboral" IS NOT DISTINCT FROM :vinculacion
+              AND "FechaHasta" IS NULL
+              AND "FechaDesde" <= :fecha
+            RETURNING "IdHistorialSalario", "FechaHasta"
+        ''', dict(id=historial["IdHistorialSalario"],
+                  persona=id_registro_personal,
+                  vinculacion=historial["IdVinculacionLaboral"],
+                  fecha=fecha_retiro))
+
+    def registrar_historial_reintegro(self, persona, ciclo, salario, fecha, usuario):
+        # RegistroPersonal bloqueado por Contratación; el ciclo nuevo ya
+        # fue activado dentro de la misma transacción.
+        ciclos = self.db.execute(text('''
+            SELECT "IdVinculacionLaboral", "NumeroCiclo", "EstadoVinculacion",
+                   "FechaIngreso", "FechaRetiro"
+            FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :persona
+            ORDER BY "NumeroCiclo" DESC
+            FOR UPDATE
+        '''), {"persona": persona}).mappings().all()
+        anteriores = [v for v in ciclos if v["IdVinculacionLaboral"] != ciclo]
+        if (not anteriores or ciclos[0]["IdVinculacionLaboral"] != ciclo
+                or anteriores[0]["NumeroCiclo"] != ciclos[0]["NumeroCiclo"] - 1
+                or any(v["EstadoVinculacion"] != "RETIRADO" for v in anteriores)):
+            raise ValueError("Los ciclos anteriores del reintegro requieren revisión.")
+        previo = anteriores[0]
+        retiro = previo["FechaRetiro"]
+        if retiro is None or fecha <= retiro:
+            raise ValueError("La fecha de reintegro debe ser posterior al retiro anterior.")
+        filas = self.obtener_historial_salarial(persona)
+        if any(h["IdVinculacionLaboral"] == ciclo for h in filas):
+            raise ValueError("El nuevo ciclo ya tiene historial salarial; requiere revisión.")
+        abierto = self.obtener_historial_vigente_bloqueado(persona)
+        if abierto is not None:
+            if abierto["IdVinculacionLaboral"] != previo["IdVinculacionLaboral"]:
+                # Un historial sin ciclo solo se acredita contra el único
+                # ciclo anterior, con fecha de ingreso conocida.
+                if not (abierto["IdVinculacionLaboral"] is None
+                        and len(anteriores) == 1
+                        and previo["NumeroCiclo"] == 1
+                        and previo["FechaIngreso"] is not None
+                        and previo["FechaIngreso"] <= abierto["FechaDesde"] <= retiro):
+                    raise ValueError("Historial abierto anterior al reintegro no acreditado.")
+                self.cerrar_historial_por_retiro(persona, None, retiro)
+            else:
+                self.cerrar_historial_por_retiro(persona, previo["IdVinculacionLaboral"], retiro)
+        elif any(h["FechaHasta"] is not None and h["FechaHasta"] > retiro for h in filas):
+            raise ValueError("Existen vigencias cerradas posteriores al retiro anterior.")
+        return self.registrar_historial_salarial(
+            persona, ciclo, salario, fecha, "CONTRATACION",
+            "Salario inicial de reintegro", usuario
+        )
+
     def registrar_historial_salarial(self, id_registro_personal, id_vinculacion,
                                      salario, fecha_desde, fuente, motivo, usuario):
         return self._ejecutar_una_fila('''

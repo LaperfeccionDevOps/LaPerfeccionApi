@@ -1190,3 +1190,150 @@ class GestionSalarialService:
         except Exception:
             self.db.rollback()
             raise
+
+
+    # GS-10: consulta y actualización individual, sin crear cargas Excel.
+    def buscar_trabajadores_individual(self, consulta, limite=30):
+        from sqlalchemy import text
+        consulta = consulta.strip()
+        if not 2 <= len(consulta) <= 150 or not 1 <= limite <= 50:
+            raise ValueError("Consulta o límite inválido.")
+        filas = self.db.execute(text("""
+            SELECT rp."IdRegistroPersonal", rp."NumeroIdentificacion",
+                   TRIM(CONCAT_WS(' ', rp."Nombres", rp."Apellidos")) AS "NombreCompleto",
+                   rp."IdEstadoProceso"
+            FROM public."RegistroPersonal" rp
+            WHERE (rp."IdEstadoProceso" = 25 OR EXISTS (
+                SELECT 1 FROM public."HistorialSalarioTrabajador" hs
+                WHERE hs."IdRegistroPersonal" = rp."IdRegistroPersonal"
+            ) OR EXISTS (
+                SELECT 1 FROM public."VinculacionLaboral" vl
+                WHERE vl."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                  AND vl."EstadoVinculacion" = 'ACTIVO'
+            )) AND (
+                STRPOS(LOWER(rp."NumeroIdentificacion"), LOWER(:q)) > 0
+                OR STRPOS(LOWER(CONCAT_WS(' ', rp."Nombres", rp."Apellidos")), LOWER(:q)) > 0
+            )
+            ORDER BY CASE WHEN rp."NumeroIdentificacion" = :q THEN 0 ELSE 1 END,
+                     "NombreCompleto", rp."IdRegistroPersonal"
+            LIMIT :limite
+        """), {"q": consulta, "limite": limite}).mappings().all()
+        return [dict(f) for f in filas]
+
+    def consultar_trabajador_individual(self, persona):
+        from sqlalchemy import text
+        fila = self.db.execute(text("""
+            SELECT "IdRegistroPersonal", "NumeroIdentificacion", "IdEstadoProceso",
+                   TRIM(CONCAT_WS(' ', "Nombres", "Apellidos")) AS "NombreCompleto"
+            FROM public."RegistroPersonal" WHERE "IdRegistroPersonal" = :id
+        """), {"id": persona}).mappings().first()
+        if fila is None:
+            raise LookupError("Trabajador no encontrado.")
+        acc = self.repo.obtener_asignacion_cargo_cliente(persona)
+        vl = self.repo.obtener_vinculaciones_activas(persona)
+        historial = self.repo.obtener_historial_salarial(persona)
+        motivos = []
+        if persona not in self.repo.obtener_poblacion_minima():
+            motivos.append("Trabajador fuera de la población laboral elegible.")
+        if len(acc) != 1 or len(vl) > 1:
+            motivos.append("Fuentes salariales ausentes o ambiguas.")
+        anterior = acc[0]["Salario"] if len(acc) == 1 else None
+        try:
+            anterior = self.normalizar_salario(anterior)
+        except ValueError:
+            anterior = None
+            motivos.append("Salario anterior no verificable.")
+        if len(vl) == 1 and vl[0]["Salario"] is not None and vl[0]["Salario"] != anterior:
+            motivos.append("Las fuentes salariales tienen valores diferentes.")
+        identificacion = self.normalizar_identificacion(fila["NumeroIdentificacion"])
+        if not identificacion or len(self.repo.buscar_trabajador_por_identificacion(identificacion)) != 1:
+            motivos.append("Identificación inválida o ambigua.")
+        return {"trabajador": dict(fila), "SalarioActual": anterior,
+                "asignaciones": acc, "vinculaciones": vl, "historial": historial,
+                "PuedeActualizar": not motivos, "Motivos": motivos}
+
+    def _preparar_individual(self, persona, salario, fecha, motivo, salario_esperado):
+        from datetime import datetime, timezone, timedelta
+        from sqlalchemy import text
+        nuevo = self.normalizar_salario(salario)
+        esperado = self.normalizar_salario(salario_esperado)
+        motivo = motivo.strip()
+        if not motivo or len(motivo) > 1000:
+            raise ValueError("El motivo es obligatorio (máximo 1000 caracteres).")
+        datos = self.consultar_trabajador_individual(persona)
+        motivos = list(datos["Motivos"])
+        anterior = datos["SalarioActual"]
+        vl = datos["vinculaciones"]
+        ciclo = vl[0] if len(vl) == 1 else None
+        historial = datos["historial"]
+        if anterior != esperado:
+            motivos.append("El salario cambió desde la consulta. Actualice la información.")
+        if anterior is not None and nuevo < anterior:
+            motivos.append("La disminución salarial requiere revisión.")
+        if fecha > datetime.now(timezone(timedelta(hours=-5))).date():
+            motivos.append("La vigencia futura solo permite simulación.")
+        if ciclo and (ciclo["FechaIngreso"] is None or fecha < ciclo["FechaIngreso"]):
+            motivos.append("Fecha incompatible con el ingreso del ciclo activo.")
+        pendiente = self.db.execute(text("""SELECT EXISTS (
+            SELECT 1 FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id AND "EstadoVinculacion" = 'EN_PROCESO'
+        )"""), {"id": persona}).scalar()
+        if pendiente:
+            motivos.append("Existe una vinculación en proceso; requiere revisión.")
+        if historial:
+            ultimo = historial[0]
+            id_ciclo = ciclo["IdVinculacionLaboral"] if ciclo else None
+            if (ultimo["FechaHasta"] is not None or ultimo["FechaDesde"] > fecha
+                or ultimo["SalarioBasico"] != anterior
+                or ultimo["IdVinculacionLaboral"] != id_ciclo
+                or (ultimo["FechaDesde"] == fecha and nuevo != anterior)):
+                motivos.append("Historial salarial incompatible con la vigencia o el ciclo actual.")
+        if self.repo.existe_trabajador_aplicado(persona, fecha) and nuevo != anterior:
+            motivos.append("Ya existe una carga aplicada para esta vigencia.")
+        return {**datos, "SalarioNuevo": nuevo, "FechaVigencia": fecha,
+                "MotivoCambio": motivo, "PuedeActualizar": not motivos,
+                "Motivos": motivos, "CambioSalario": anterior != nuevo,
+                "CreaHistorial": not historial or anterior != nuevo}
+
+    def validar_individual(self, persona, salario, fecha, motivo, salario_esperado):
+        return self._preparar_individual(persona, salario, fecha, motivo, salario_esperado)
+
+    def aplicar_individual(self, persona, salario, fecha, motivo, salario_esperado, usuario):
+        try:
+            # Mismo bloqueo que las cargas masivas: serializa las fuentes compartidas.
+            self.repo.bloquear_fuentes_salariales()
+            if not self.repo.bloquear_trabajador(persona):
+                raise LookupError("Trabajador no encontrado.")
+            datos = self._preparar_individual(persona, salario, fecha, motivo, salario_esperado)
+            if not datos["PuedeActualizar"]:
+                raise ValueError("; ".join(datos["Motivos"]))
+            nuevo = datos["SalarioNuevo"]
+            acc = datos["asignaciones"][0]
+            vl = datos["vinculaciones"]
+            ciclo = vl[0] if vl else None
+            id_ciclo = ciclo["IdVinculacionLaboral"] if ciclo else None
+            abierto = self.repo.obtener_historial_vigente_bloqueado(persona)
+            if acc["Salario"] != nuevo:
+                self.repo.actualizar_salario_asignacion(acc["IdAsignacionCargoCliente"], persona, acc["Salario"], nuevo, usuario)
+            if ciclo and ciclo["Salario"] != nuevo:
+                self.repo.actualizar_salario_vinculacion(id_ciclo, persona, ciclo["IdEmpresaContratante"], ciclo["Salario"], nuevo, usuario)
+            if abierto is None or abierto["SalarioBasico"] != nuevo:
+                if abierto:
+                    self.repo.cerrar_historial_salarial(abierto["IdHistorialSalario"], persona, fecha)
+                self.repo.registrar_historial_salarial(persona, id_ciclo, nuevo, fecha,
+                    "ACTUALIZACION_INDIVIDUAL", datos["MotivoCambio"], usuario)
+            acc_final = self.repo.obtener_asignacion_cargo_cliente(persona)
+            vl_final = self.repo.obtener_vinculaciones_activas(persona)
+            hs = self.repo.obtener_salario_por_fecha(persona, fecha)
+            if (len(acc_final) != 1 or acc_final[0]["Salario"] != nuevo
+                or len(vl_final) != len(vl) or any(v["Salario"] != nuevo for v in vl_final)
+                or len(hs) != 1 or hs[0]["SalarioBasico"] != nuevo
+                or hs[0]["IdVinculacionLaboral"] != id_ciclo):
+                raise ValueError("La verificación salarial final no coincide.")
+            resultado = self.consultar_trabajador_individual(persona)
+            self.db.commit()
+            return {"success": True, "CambioSalario": datos["CambioSalario"],
+                    "CreaHistorial": datos["CreaHistorial"], "resultado": resultado}
+        except Exception:
+            self.db.rollback()
+            raise
