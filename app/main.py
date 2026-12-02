@@ -138,6 +138,10 @@ from api.routers.nomina_incapacidades_routers import (
     router as nomina_incapacidades_router,
 )
 
+from api.routers.nomina_gestion_salarial_routers import (
+    router as nomina_gestion_salarial_router,
+)
+
 from api.routers.nomina_retiros_routers import router as nomina_retiros_router
 from api.routers.nucleo_familiar_routers import router as nucleo_familiar_router
 
@@ -330,6 +334,7 @@ app.include_router(solicitud_autorizacion_agenda_disciplinaria_router)
 app.include_router(asistente_descargo_proceso_disciplinario_router)
 app.include_router(nomina_retiros_router)
 app.include_router(nomina_incapacidades_router)
+app.include_router(nomina_gestion_salarial_router)
 app.include_router(nomina_comunicaciones_routers.router)
 app.include_router(nomina_actualizacion_datos_router)
 app.include_router(panel_gerencial_rrll_router)
