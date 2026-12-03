@@ -12,8 +12,8 @@ from sqlalchemy import text
 from repositories.gestion_salarial_repo import GestionSalarialRepo
 
 
-# Sin versiones autorizadas hasta confirmacion formal de Nomina.
-VERSIONES_REGLA_AUTORIZADAS = frozenset()
+# Version financiera definida por Nomina; integracion sujeta a pruebas QA.
+VERSIONES_REGLA_AUTORIZADAS = frozenset({"INC04-NOMINA-V1"})
 
 
 class IncapacidadLiquidacionRepo:
@@ -43,7 +43,7 @@ class IncapacidadLiquidacionRepo:
     # 2. CONSULTA DE FUENTES SALARIALES
     # =====================================================
 
-    def obtener_fuentes(self, id_incapacidad):
+    def _obtener_incapacidad_activa(self, id_incapacidad):
 
         fila = self.db.execute(
             text("""
@@ -70,7 +70,44 @@ class IncapacidadLiquidacionRepo:
                 "Incapacidad activa no encontrada"
             )
 
-        fecha = fila["FechaInicio"]
+        return dict(fila)
+
+    def obtener_fuentes(self, id_incapacidad):
+
+        fila = self._obtener_incapacidad_activa(id_incapacidad)
+        return self._obtener_fuentes_incapacidad(fila)
+
+    def _obtener_fuentes_incapacidad(self, fila, evento=None):
+
+        inicio = fila["FechaInicio"]
+        fecha = inicio
+        persona = fila["IdRegistroPersonal"]
+        id_evento = fila["IdIncapacidadEvento"]
+
+        if evento is None and id_evento is not None:
+            evento = self.obtener_evento(id_evento)
+            if evento is None:
+                raise ValueError("Evento de incapacidad no encontrado")
+
+        if evento is not None:
+            if (not evento["Activo"]
+                    or evento["IdRegistroPersonal"] != persona
+                    or (id_evento is not None
+                        and evento["IdIncapacidadEvento"] != id_evento)):
+                raise ValueError("Evento incompatible con la incapacidad")
+            fecha = evento["FechaInicioEvento"]
+            if fecha is None or inicio is None or fecha > inicio:
+                raise ValueError("Fecha inicial del evento invalida")
+            if fila["EsProrroga"]:
+                if fecha >= inicio:
+                    raise ValueError("La prorroga debe ser posterior al inicio del evento")
+            elif fecha != inicio:
+                raise ValueError("La incapacidad inicial no coincide con el evento")
+        elif fila["EsProrroga"]:
+            raise ValueError("La prorroga requiere un evento previo del aplicativo")
+
+        if fecha is None:
+            raise ValueError("Fecha de referencia salarial obligatoria")
 
         salarios = GestionSalarialRepo(
             self.db
@@ -82,8 +119,21 @@ class IncapacidadLiquidacionRepo:
         if len(salarios) != 1:
             raise ValueError(
                 "No existe una vigencia salarial unica "
-                "para la fecha de inicio"
+                "para la fecha de inicio del evento"
             )
+
+        if evento is not None:
+            if salarios[0]["IdVinculacionLaboral"] != evento["IdVinculacionLaboral"]:
+                raise ValueError("El salario original no corresponde al ciclo del evento")
+            # La vigencia actual solo verifica el ciclo; no aporta el valor salarial.
+            if fila["EsProrroga"]:
+                vigencias_actuales = GestionSalarialRepo(self.db).obtener_salario_por_fecha(
+                    persona, inicio
+                )
+                if (len(vigencias_actuales) != 1
+                        or vigencias_actuales[0]["IdVinculacionLaboral"]
+                        != evento["IdVinculacionLaboral"]):
+                    raise ValueError("La prorroga no tiene una vigencia del mismo ciclo laboral")
 
         minimo = self.db.execute(
             text("""
@@ -107,7 +157,8 @@ class IncapacidadLiquidacionRepo:
         return {
             "incapacidad": dict(fila),
             "salario": salarios[0],
-            "minimo": dict(minimo)
+            "minimo": dict(minimo),
+            "FechaReferenciaSalarial": fecha
         }
 
     # =====================================================
@@ -281,11 +332,7 @@ class IncapacidadLiquidacionRepo:
         id_evento
     ):
 
-        fuentes = self.obtener_fuentes(
-            id_incapacidad
-        )
-
-        persona = fuentes["incapacidad"][
+        persona = self._obtener_incapacidad_activa(id_incapacidad)[
             "IdRegistroPersonal"
         ]
 
@@ -297,10 +344,6 @@ class IncapacidadLiquidacionRepo:
 
         evento = self.bloquear_evento(
             id_evento
-        )
-
-        fuentes = self.obtener_fuentes(
-            id_incapacidad
         )
 
         if incapacidad["IdRegistroPersonal"] != persona:
@@ -315,6 +358,10 @@ class IncapacidadLiquidacionRepo:
             raise ValueError(
                 "El evento pertenece a otro trabajador"
             )
+
+        fuentes = self._obtener_fuentes_incapacidad(
+            self._obtener_incapacidad_activa(id_incapacidad), evento
+        )
 
         if (
             evento["IdVinculacionLaboral"]
@@ -385,12 +432,27 @@ class IncapacidadLiquidacionRepo:
             if secuencia[0]["FechaInicio"] != evento["FechaInicioEvento"]:
                 raise ValueError("Inicio del evento inconsistente")
 
-            for previa, siguiente in zip(secuencia, secuencia[1:]):
-                if (siguiente["FechaInicio"] - previa["FechaFinal"]).days != 1:
-                    raise ValueError("Las incapacidades anteriores no son consecutivas")
+            # Reutilizar la misma politica temporal del servicio de liquidacion.
+            # Importacion local para evitar dependencia circular.
+            from services.liquidacion_incapacidades_service import (
+                LiquidacionIncapacidadesService,
+            )
+            servicio = LiquidacionIncapacidadesService(self.db)
+            origen = servicio.obtener_origen(incapacidad["TipoIncapacidad"])
+            if origen in ("MATERNIDAD", "PATERNIDAD"):
+                raise ValueError("Este tipo de licencia no admite prorrogas")
+            if any(servicio.obtener_origen(fila["TipoIncapacidad"]) != origen
+                   for fila in secuencia):
+                raise ValueError("El evento contiene origenes de incapacidad incompatibles")
 
-            if (inicio - secuencia[-1]["FechaFinal"]).days != 1:
-                raise ValueError("La prorroga debe iniciar al dia siguiente de la incapacidad anterior")
+            for previa, siguiente in zip(secuencia, secuencia[1:]):
+                servicio.validar_continuidad_fechas(
+                    siguiente["FechaInicio"], previa["FechaFinal"], origen
+                )
+
+            servicio.validar_continuidad_fechas(
+                inicio, secuencia[-1]["FechaFinal"], origen
+            )
 
         # La continuidad clinica sigue pendiente de confirmacion.
         # La secuencia se revalida al guardar la liquidacion.
@@ -669,6 +731,9 @@ class IncapacidadLiquidacionRepo:
         if version_regla not in VERSIONES_REGLA_AUTORIZADAS:
             raise ValueError("Version de reglas financieras no autorizada")
 
+        if id_liquidacion_esperada is not None:
+            raise ValueError("Reliquidacion definitiva deshabilitada")
+
         persona = fuentes["incapacidad"][
             "IdRegistroPersonal"
         ]
@@ -701,6 +766,13 @@ class IncapacidadLiquidacionRepo:
             raise ValueError(
                 "Las fuentes cambiaron durante el calculo"
             )
+
+        referencia = actuales["FechaReferenciaSalarial"]
+        if (referencia != evento["FechaInicioEvento"]
+                or referencia > incapacidad["FechaInicio"]
+                or (incapacidad["EsProrroga"] and referencia == incapacidad["FechaInicio"])
+                or (not incapacidad["EsProrroga"] and referencia != incapacidad["FechaInicio"])):
+            raise ValueError("Referencia salarial incompatible con el evento")
 
         salario = actuales["salario"]
         minimo = actuales["minimo"]
@@ -773,7 +845,18 @@ class IncapacidadLiquidacionRepo:
         dias_previos = servicio.obtener_dias_previos(actuales)
         if resultado["Detalle"][0]["DiaAcumuladoDesde"] != dias_previos + 1:
             raise ValueError("Dias acumulados incompatibles con el evento")
-        # La continuidad clinica y las reglas definitivas siguen pendientes.
+        # Recalcular con las reglas autorizadas antes de persistir.
+        from services.calculo_incapacidades_service import Reglas, calcular
+        esperado = calcular(
+            inicio=incapacidad["FechaInicio"], fin=incapacidad["FechaFinal"],
+            salario=salario["SalarioBasico"], minimo=minimo["SalarioMinimo"],
+            tipo=incapacidad["TipoIncapacidad"], prorroga=incapacidad["EsProrroga"],
+            dias_previos=dias_previos,
+            reglas=Reglas(tasa_eps=Decimal("0.6667"), piso_al_50=True,
+                          redondeo="TOTAL", version=version_regla),
+        )
+        if resultado != esperado:
+            raise ValueError("Resultado incompatible con las reglas financieras autorizadas")
 
         with self.db.begin_nested():
 
@@ -820,7 +903,7 @@ class IncapacidadLiquidacionRepo:
                         :parametro,
                         :version,
                         TRUE,
-                        :inicio,
+                        :referencia,
                         :inicio,
                         :fin,
                         :salario,
@@ -843,6 +926,7 @@ class IncapacidadLiquidacionRepo:
                     "version": version,
                     "historial": salario["IdHistorialSalario"],
                     "parametro": minimo["IdParametroSalarioMinimo"],
+                    "referencia": referencia,
                     "inicio": incapacidad["FechaInicio"],
                     "fin": incapacidad["FechaFinal"],
                     "salario": salario["SalarioBasico"],

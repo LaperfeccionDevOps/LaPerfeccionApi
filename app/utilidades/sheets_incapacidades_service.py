@@ -152,8 +152,7 @@ def obtener_datos_incapacidad(
     ).mappings().first()
 
 
-# INC-04.5.D.1: consulta preparada, deliberadamente no conectada
-# al sincronizador. No publicar columnas financieras hasta autorizacion.
+# INC-04.9.7.C: consulta vigente, utilizada solo con politica habilitada.
 def obtener_liquidacion_para_google_sheets(db: Session, id_incapacidad: int):
     """Lee exclusivamente la version vigente; no calcula ni escribe."""
     from repositories.incapacidad_liquidacion_repo import (
@@ -182,9 +181,31 @@ def obtener_liquidacion_para_google_sheets(db: Session, id_incapacidad: int):
     return dict(fila)
 
 
-# INC-04.5.D.2: configuracion cerrada hasta autorizacion de Nomina.
-# No habilitar sin validar reglas, migracion y politica de datos manuales.
-POLITICA_FINANCIERA_SHEETS = None
+# INC-04.9.7.C: reglas confirmadas; activacion pendiente de pruebas integrales.
+POLITICA_FINANCIERA_CONFIRMADA = {
+    "mes": "NOMBRE",
+    "dias_j": "ENTIDAD",
+    "sin_pago": "VACIO",
+    "diferencia_negativa": True,
+}
+def _obtener_politica_financiera_sheets():
+    valor = os.getenv("INCAPACIDADES_PUBLICACION_FINANCIERA_HABILITADA", "false").strip().lower()
+    if valor not in {"true", "false"}:
+        raise RuntimeError("Configuracion de publicacion financiera invalida")
+    return POLITICA_FINANCIERA_CONFIRMADA.copy() if valor == "true" else None
+
+
+def _validar_entorno_publicacion(db, spreadsheet_id):
+    db_esperada = os.getenv("INCAPACIDADES_DB_ESPERADA", "").strip()
+    sheet_esperado = os.getenv("INCAPACIDADES_SHEET_ESPERADO", "").strip()
+    if not db_esperada or not sheet_esperado:
+        raise RuntimeError("Configuracion de ambiente incompleta")
+    if spreadsheet_id != sheet_esperado:
+        raise RuntimeError("Google Sheets no autorizado")
+    if db.execute(text("SELECT current_database()")).scalar() != db_esperada:
+        raise RuntimeError("Base de datos no autorizada")
+    if os.getenv("GOOGLE_SHEETS_INCAPACIDADES_WORKER_HABILITADO", "").strip().lower() != "true":
+        raise RuntimeError("Worker deshabilitado")
 
 
 def construir_columnas_financieras(datos, liquidacion, *, politica):
@@ -217,16 +238,15 @@ def construir_columnas_financieras(datos, liquidacion, *, politica):
         if not isinstance(valor, Decimal) or not valor.is_finite() or valor < 0:
             raise ValueError("Valor financiero invalido")
 
-    # INC-04.9: J y S sin pago confirmadas por Nomina.
-    # Mes y diferencia negativa siguen pendientes de confirmacion.
+    # INC-04.9.7.C: mes inicial propio y diferencia negativa confirmados.
     mes = politica["mes"]
     dias_j = politica["dias_j"]
     sin_pago = politica["sin_pago"]
     negativos = politica["diferencia_negativa"]
-    if (mes not in ("NUMERO", "NOMBRE")
+    if (mes != "NOMBRE"
             or dias_j != "ENTIDAD"
             or sin_pago != "VACIO"
-            or type(negativos) is not bool):
+            or negativos is not True):
         raise ValueError("Politica financiera Sheets invalida")
     meses = ("ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
              "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE")
@@ -235,10 +255,8 @@ def construir_columnas_financieras(datos, liquidacion, *, politica):
         diferencia = ""
     else:
         diferencia = entidad - pagado
-        if diferencia < 0 and not negativos:
-            diferencia = Decimal("0")
     return {
-        "B": numero_mes if mes == "NUMERO" else meses[numero_mes - 1],
+        "B": meses[numero_mes - 1],
         "I": _formatear_valor(entidad),
         "J": dias[1],
         "K": _formatear_valor(empresa),
@@ -412,6 +430,27 @@ def _actualizar_fila_incapacidad(
     )
 
 
+def _verificar_columnas_financieras(service, spreadsheet_id, numero_fila, datos):
+    columnas = ("B", "I", "J", "K", "L", "S")
+    esperadas = {c: datos[c] for c in columnas if c in datos}
+    if not esperadas:
+        return
+    respuesta = service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"{NOMBRE_HOJA}!A{numero_fila}:V{numero_fila}",
+        valueRenderOption="UNFORMATTED_VALUE",
+    ).execute()
+    fila = (respuesta.get("values") or [[]])[0]
+    if len(fila) < 22 or str(fila[21]).strip() != str(datos["V"]):
+        raise RuntimeError("No coincide el identificador de la fila sincronizada")
+    for columna, esperado in esperadas.items():
+        indice = ord(columna) - ord("A")
+        actual = fila[indice] if indice < len(fila) else ""
+        if actual != esperado:
+            raise RuntimeError(f"Verificacion financiera fallida en columna {columna}: esperado={esperado!r}, recibido={actual!r}")
+    logger.info("Incapacidad %s: columnas financieras verificadas %s", datos["V"], esperadas)
+
+
 def _aplicar_formato_fechas(service, spreadsheet_id: str, numero_fila: int):
     metadata = service.spreadsheets().get(
         spreadsheetId=spreadsheet_id,
@@ -470,12 +509,13 @@ def sincronizar_incapacidad_google_sheets(
     id_incapacidad: int,
 ) -> dict:
     try:
+        spreadsheet_id = _obtener_spreadsheet_id()
+        _validar_entorno_publicacion(db, spreadsheet_id)
+        politica = _obtener_politica_financiera_sheets()
         datos = obtener_datos_incapacidad(
             db=db,
             id_incapacidad=id_incapacidad,
         )
-
-        spreadsheet_id = _obtener_spreadsheet_id()
 
         service = get_sheets_service()
 
@@ -502,6 +542,12 @@ def sincronizar_incapacidad_google_sheets(
             return {"success": True, "id_incapacidad": id_incapacidad, "accion": accion}
 
         datos_sheet = construir_datos_google_sheets(datos)
+        logger.info("Incapacidad %s: politica financiera habilitada=%s", id_incapacidad, politica is not None)
+        if politica is not None:
+            liquidacion = obtener_liquidacion_para_google_sheets(db, id_incapacidad)
+            datos_sheet.update(construir_columnas_financieras(
+                datos, liquidacion, politica=politica
+            ))
         if estado == "NEGADO":
             datos_sheet["U"] = (datos["CausalNegacion"] or "").upper()
 
@@ -530,6 +576,7 @@ def sincronizar_incapacidad_google_sheets(
             accion = "ACTUALIZADA"
 
         _aplicar_formato_fechas(service, spreadsheet_id, numero_fila)
+        _verificar_columnas_financieras(service, spreadsheet_id, numero_fila, datos_sheet)
 
         logger.info(
             "Incapacidad %s sincronizada: %s",

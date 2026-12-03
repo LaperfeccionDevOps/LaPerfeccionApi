@@ -2,6 +2,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 import hashlib
+import os
 import secrets
 from uuid import UUID
 
@@ -28,8 +29,12 @@ router = APIRouter(
 )
 
 
-# INC-04.9.6.B: no activar hasta completar la integracion definitiva.
-INTEGRACION_FINANCIERA_APROBACION_HABILITADA = False
+# INC-04.10.5.2: aprobacion financiera deshabilitada por defecto.
+def _aprobacion_financiera_habilitada():
+    valor = os.getenv("INCAPACIDADES_APROBACION_FINANCIERA_HABILITADA", "false").strip().lower()
+    if valor not in {"true", "false"}:
+        raise HTTPException(status_code=503, detail="Configuración de aprobación financiera inválida.")
+    return valor == "true"
 
 
 ROLES_NOMINA_PERMITIDOS = {
@@ -2383,11 +2388,18 @@ def actualizar_datos_incapacidad_nomina(
     }
 
 
-# INC-04.5.C.3: consultas financieras de solo lectura, exclusivamente QA.
-def _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad):
+# INC-04.10.5.2: consultas financieras en el ambiente autorizado.
+def _validar_entorno_financiero(db):
+    esperada = os.getenv("INCAPACIDADES_DB_ESPERADA", "").strip()
+    if not esperada:
+        raise HTTPException(status_code=503, detail="Ambiente financiero sin configurar.")
+    if db.execute(text("SELECT current_database()")).scalar_one() != esperada:
+        raise HTTPException(status_code=403, detail="Base de datos no autorizada para incapacidades.")
+
+
+def _validar_consulta_financiera(db, usuario_actual, id_incapacidad):
     _validar_acceso_nomina(usuario_actual)
-    if db.execute(text("SELECT current_database()")).scalar_one() != "LA_PERFECCION_QA":
-        raise HTTPException(status_code=403, detail="Consulta financiera habilitada solo en QA")
+    _validar_entorno_financiero(db)
     existe = db.execute(text('''
         SELECT 1 FROM public."IncapacidadTrabajador"
         WHERE "IdIncapacidadTrabajador" = :id AND "Activo" = TRUE
@@ -2403,7 +2415,7 @@ def consultar_liquidacion_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
     return {"LiquidacionVigente": LiquidacionIncapacidadesService(db).consultar_liquidacion(id_incapacidad)}
 
 
@@ -2413,8 +2425,98 @@ def consultar_historial_liquidaciones_nomina(
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
 ):
-    _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
     return {"Historial": LiquidacionIncapacidadesService(db).consultar_historial(id_incapacidad)}
+
+
+# Vista hipotetica de un evento: no modifica registros ni adquiere bloqueos.
+class _RepoEventoConsulta:
+    def __init__(self, repo, fuentes, registros):
+        self._repo = repo
+        self._fuentes = fuentes
+        self._registros = registros
+
+    def __getattr__(self, nombre):
+        return getattr(self._repo, nombre)
+
+    def obtener_fuentes(self, id_incapacidad):
+        if id_incapacidad != self._fuentes["incapacidad"]["IdIncapacidadTrabajador"]:
+            raise ValueError("Incapacidad incompatible con la consulta")
+        return self._fuentes
+
+    def obtener_incapacidades_evento(self, id_evento):
+        if id_evento != self._fuentes["incapacidad"]["IdIncapacidadEvento"]:
+            raise ValueError("Evento incompatible con la consulta")
+        return self._registros
+
+
+def _preparar_evento_consulta(db, id_incapacidad, id_evento):
+    from repositories.incapacidad_liquidacion_repo import VERSIONES_REGLA_AUTORIZADAS
+
+    servicio = LiquidacionIncapacidadesService(db)
+    repo = servicio.repo
+    actual = repo._obtener_incapacidad_activa(id_incapacidad)
+    if not actual["EsProrroga"]:
+        raise ValueError("Solo las prorrogas requieren seleccionar evento")
+    estado = _consultar_estado_incapacidad(db, id_incapacidad)
+    if not estado or estado["Estado"] != "REGISTRADA":
+        raise ValueError("La incapacidad debe estar registrada")
+    evento = repo.obtener_evento(id_evento)
+    if not evento:
+        raise ValueError("Evento no encontrado")
+    fuentes = repo._obtener_fuentes_incapacidad(actual, evento)
+    fuentes["incapacidad"]["IdIncapacidadEvento"] = id_evento
+    anteriores = [r for r in repo.obtener_incapacidades_evento(id_evento)
+                  if r["IdIncapacidadTrabajador"] != id_incapacidad]
+    if not anteriores or any(r["FechaFinal"] >= actual["FechaInicio"] for r in anteriores):
+        raise ValueError("La incapacidad anterior no existe o presenta fechas superpuestas con la prórroga")
+    for previa in anteriores:
+        vigente = repo.obtener_liquidacion_vigente(previa["IdIncapacidadTrabajador"])
+        if (vigente is None or vigente["VersionRegla"] not in VERSIONES_REGLA_AUTORIZADAS
+                or vigente["FechaReferenciaSalarial"] != fuentes["FechaReferenciaSalarial"]
+                or vigente["SalarioBasico"] != fuentes["salario"]["SalarioBasico"]
+                or vigente["SalarioMinimo"] != fuentes["minimo"]["SalarioMinimo"]):
+            raise ValueError("Antecedente sin liquidacion autorizada o con base salarial diferente")
+    servicio.repo = _RepoEventoConsulta(repo, fuentes, anteriores + [fuentes["incapacidad"]])
+    servicio.validar_fuentes(fuentes)
+    dias = servicio.obtener_dias_previos(fuentes)
+    return servicio, {
+        "IdIncapacidadEvento": id_evento,
+        "FechaInicioEvento": evento["FechaInicioEvento"],
+        "FechaReferenciaSalarial": fuentes["FechaReferenciaSalarial"],
+        "FechaFinalAnterior": max(r["FechaFinal"] for r in anteriores),
+        "DiasPrevios": dias,
+        "SalarioBasico": fuentes["salario"]["SalarioBasico"],
+        "SalarioMinimo": fuentes["minimo"]["SalarioMinimo"],
+    }
+
+
+@router.get("/{id_incapacidad}/eventos-elegibles")
+def consultar_eventos_elegibles_nomina(
+    id_incapacidad: int,
+    db: Session = Depends(get_db),
+    usuario_actual=Depends(get_current_user),
+):
+    _validar_gestion_nomina(usuario_actual)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
+    actual = LiquidacionIncapacidadesService(db).repo._obtener_incapacidad_activa(id_incapacidad)
+    estado = _consultar_estado_incapacidad(db, id_incapacidad)
+    if not actual["EsProrroga"] or not estado or estado["Estado"] != "REGISTRADA":
+        return {"Eventos": []}
+    candidatos = db.execute(text("""
+        SELECT "IdIncapacidadEvento" FROM public."IncapacidadEvento"
+        WHERE "Activo" = TRUE AND "IdRegistroPersonal" = :persona
+          AND "FechaInicioEvento" < :inicio
+        ORDER BY "FechaInicioEvento" DESC, "IdIncapacidadEvento" DESC
+    """), {"persona": actual["IdRegistroPersonal"], "inicio": actual["FechaInicio"]}).scalars().all()
+    eventos = []
+    for id_evento in candidatos:
+        try:
+            _, resumen = _preparar_evento_consulta(db, id_incapacidad, id_evento)
+        except ValueError:
+            continue
+        eventos.append(resumen)
+    return {"Eventos": eventos}
 
 
 @router.get("/{id_incapacidad}/liquidacion/simular")
@@ -2422,20 +2524,24 @@ def simular_liquidacion_nomina(
     id_incapacidad: int,
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
+    id_evento: int | None = Query(default=None, gt=0),
 ):
-    _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
     # Escenario de pruebas, NO constituye una politica aprobada por Nomina.
     reglas = Reglas(
         tasa_eps=Decimal("0.6667"),
         piso_al_50=True,
-        redondeo="TRAMO",
+        redondeo="TOTAL",
         version="SIMULACION-INC04-V1",
     )
     try:
-        resultado = LiquidacionIncapacidadesService(db).simular(id_incapacidad, reglas)
+        servicio = LiquidacionIncapacidadesService(db)
+        if id_evento is not None:
+            servicio, _ = _preparar_evento_consulta(db, id_incapacidad, id_evento)
+        resultado = servicio.simular(id_incapacidad, reglas)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    resultado["Advertencia"] = "Simulacion QA no autorizada para pagos ni recobros"
+    resultado["Advertencia"] = "Simulación informativa no autorizada para pagos ni recobros"
     resultado["ParametrosSimulacion"] = {
         "TasaEPS": str(reglas.tasa_eps),
         "PisoAl50": reglas.piso_al_50,
@@ -2449,6 +2555,7 @@ def aprobar_incapacidad_nomina(
     id_incapacidad: int,
     db: Session = Depends(get_db),
     usuario_actual=Depends(get_current_user),
+    id_evento: int | None = Query(default=None, gt=0),
 ):
     _validar_gestion_nomina(usuario_actual)
 
@@ -2477,28 +2584,23 @@ def aprobar_incapacidad_nomina(
         """
     )
 
-    # INC-04.9.6.B: punto de integracion financiera, cerrado por defecto.
-    # La prevalidacion no sustituye la persistencia definitiva.
+    # No permitir aprobaciones sin liquidacion financiera autorizada.
     try:
-        if INTEGRACION_FINANCIERA_APROBACION_HABILITADA:
-            _validar_consulta_financiera_qa(db, usuario_actual, id_incapacidad)
-            reglas = Reglas(
-                tasa_eps=Decimal("0.6667"),
-                piso_al_50=True,
-                redondeo="TRAMO",
-                version="SIMULACION-INC04-V1",
-            )
-            try:
-                LiquidacionIncapacidadesService(db).preparar_liquidacion_para_aprobacion(
-                    id_incapacidad, reglas
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-            # Bloqueo incondicional hasta implementar y autorizar persistencia.
+        _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
+        if not _aprobacion_financiera_habilitada():
             raise HTTPException(
                 status_code=409,
-                detail="Aprobacion financiera definitiva no habilitada.",
+                detail="La aprobación financiera no está habilitada en este ambiente.",
             )
+        estado_actual = _consultar_estado_incapacidad(db, id_incapacidad)
+        if not estado_actual or estado_actual["Estado"] != "REGISTRADA":
+            _resolver_incapacidad_no_actualizada(db, id_incapacidad)
+        try:
+            LiquidacionIncapacidadesService(db).liquidar(
+                id_incapacidad, usuario_gestion, id_evento=id_evento,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         fila = db.execute(
             consulta,
@@ -2767,6 +2869,31 @@ def marcar_sin_recobro_nomina(
     }
 
 
+# INC-04.10.4.4: validar fechas reales de gestion en horario colombiano.
+def _validar_fecha_gestion_incapacidad(db, id_incapacidad, fecha, *, es_pago):
+    fila = db.execute(text("""
+        SELECT "FechaInicio", "FechaRadicacion", "Estado",
+               (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date AS "Hoy"
+        FROM public."IncapacidadTrabajador"
+        WHERE "IdIncapacidadTrabajador" = :id AND "Activo" = TRUE
+        FOR UPDATE
+    """), {"id": id_incapacidad}).mappings().first()
+    if not fila or _normalizar_estado(fila["Estado"]).upper() == "BORRADOR":
+        raise HTTPException(status_code=404, detail="La incapacidad no existe o no está disponible.")
+    estados = ("RADICADO", "EN PROCESO DE PAGO") if es_pago else (
+        "APROBADA", "SIN RECOBRO", "SIN_RECOBRO", "PENDIENTE RADICACION"
+    )
+    if _normalizar_estado(fila["Estado"]).upper() not in estados:
+        raise HTTPException(status_code=409, detail="El estado actual no permite esta gestión.")
+    if fecha > fila["Hoy"]:
+        raise HTTPException(status_code=422, detail="La fecha de pago no puede ser futura." if es_pago else "La fecha de radicación no puede ser futura.")
+    referencia = fila["FechaRadicacion"] if es_pago else fila["FechaInicio"]
+    if referencia is None:
+        raise HTTPException(status_code=422, detail="Debe existir una fecha de radicación válida." if es_pago else "La incapacidad no tiene fecha de inicio válida.")
+    if fecha < referencia:
+        raise HTTPException(status_code=422, detail="La fecha de pago no puede ser anterior a la radicación." if es_pago else "La fecha de radicación no puede ser anterior al inicio de la incapacidad.")
+
+
 @router.put("/{id_incapacidad}/radicar")
 def radicar_incapacidad_nomina(
     id_incapacidad: int,
@@ -2808,50 +2935,60 @@ def radicar_incapacidad_nomina(
         """
     )
 
-    fila = db.execute(
-        consulta,
-        {
-            "id_incapacidad": id_incapacidad,
-            "numero_radicado": numero_radicado,
-            "fecha_radicacion": payload.fecha_radicacion,
-        },
-    ).mappings().first()
+    try:
+        _validar_fecha_gestion_incapacidad(
+            db, id_incapacidad, payload.fecha_radicacion, es_pago=False,
+        )
+        fila = db.execute(
+            consulta,
+            {
+                "id_incapacidad": id_incapacidad,
+                "numero_radicado": numero_radicado,
+                "fecha_radicacion": payload.fecha_radicacion,
+            },
+        ).mappings().first()
 
-    if not fila:
+        if not fila:
+            db.rollback()
+
+            estado_actual = _consultar_estado_incapacidad(
+                db,
+                id_incapacidad,
+            )
+
+            if not estado_actual or estado_actual["Activo"] is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="La incapacidad no existe o no está disponible.",
+                )
+
+            estado = _normalizar_estado(
+                estado_actual["Estado"]
+            )
+
+            if estado.upper() == "BORRADOR":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="La incapacidad no existe o no está disponible.",
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Solo una incapacidad APROBADA, SIN RECOBRO o PENDIENTE RADICACION "
+                    "puede pasar a RADICADO. "
+                    f"Estado actual: {estado}."
+                ),
+            )
+
+        encolar_incapacidad(db, id_incapacidad)
+        db.commit()
+    except HTTPException:
         db.rollback()
-
-        estado_actual = _consultar_estado_incapacidad(
-            db,
-            id_incapacidad,
-        )
-
-        if not estado_actual or estado_actual["Activo"] is not True:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="La incapacidad no existe o no está disponible.",
-            )
-
-        estado = _normalizar_estado(
-            estado_actual["Estado"]
-        )
-
-        if estado.upper() == "BORRADOR":
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="La incapacidad no existe o no está disponible.",
-            )
-
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Solo una incapacidad APROBADA, SIN RECOBRO o PENDIENTE RADICACION "
-                "puede pasar a RADICADO. "
-                f"Estado actual: {estado}."
-            ),
-        )
-
-    encolar_incapacidad(db, id_incapacidad)
-    db.commit()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="No fue posible registrar la gestión de la incapacidad.") from exc
 
     return {
         "success": True,
@@ -3122,50 +3259,60 @@ def pagar_incapacidad_nomina(
         """
     )
 
-    fila = db.execute(
-        consulta,
-        {
-            "id_incapacidad": id_incapacidad,
-            "valor_pagado": valor_pagado,
-            "fecha_pago": payload.fecha_pago,
-        },
-    ).mappings().first()
+    try:
+        _validar_fecha_gestion_incapacidad(
+            db, id_incapacidad, payload.fecha_pago, es_pago=True,
+        )
+        fila = db.execute(
+            consulta,
+            {
+                "id_incapacidad": id_incapacidad,
+                "valor_pagado": valor_pagado,
+                "fecha_pago": payload.fecha_pago,
+            },
+        ).mappings().first()
 
-    if not fila:
+        if not fila:
+            db.rollback()
+
+            estado_actual = _consultar_estado_incapacidad(
+                db,
+                id_incapacidad,
+            )
+
+            if not estado_actual or estado_actual["Activo"] is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="La incapacidad no existe o no está disponible.",
+                )
+
+            estado = _normalizar_estado(
+                estado_actual["Estado"]
+            )
+
+            if estado.upper() == "BORRADOR":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="La incapacidad no existe o no está disponible.",
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Solo una incapacidad en estado RADICADO o EN PROCESO DE PAGO "
+                    "puede pasar a PAGADO. "
+                    f"Estado actual: {estado}."
+                ),
+            )
+
+        encolar_incapacidad(db, id_incapacidad)
+        db.commit()
+    except HTTPException:
         db.rollback()
-
-        estado_actual = _consultar_estado_incapacidad(
-            db,
-            id_incapacidad,
-        )
-
-        if not estado_actual or estado_actual["Activo"] is not True:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="La incapacidad no existe o no está disponible.",
-            )
-
-        estado = _normalizar_estado(
-            estado_actual["Estado"]
-        )
-
-        if estado.upper() == "BORRADOR":
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="La incapacidad no existe o no está disponible.",
-            )
-
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Solo una incapacidad en estado RADICADO o EN PROCESO DE PAGO "
-                "puede pasar a PAGADO. "
-                f"Estado actual: {estado}."
-            ),
-        )
-
-    encolar_incapacidad(db, id_incapacidad)
-    db.commit()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="No fue posible registrar la gestión de la incapacidad.") from exc
 
     correo_enviado, detalle_correo = _enviar_notificacion_gestion(
         db=db,

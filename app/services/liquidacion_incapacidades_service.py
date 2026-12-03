@@ -70,18 +70,27 @@ class LiquidacionIncapacidadesService:
                 "con las fechas de incapacidad"
             )
 
-        if salario["FechaDesde"] > inicio:
+        referencia = fuentes["FechaReferenciaSalarial"]
+        informacion = self.validar_evento(fuentes)
+        evento = informacion.get("Evento")
+        referencia_esperada = (
+            evento["FechaInicioEvento"] if evento is not None else inicio
+        )
+        if referencia != referencia_esperada or referencia > inicio:
+            raise ValueError("Fecha de referencia salarial incompatible con el evento")
+
+        if salario["FechaDesde"] > referencia:
 
             raise ValueError(
                 "La vigencia salarial es posterior "
-                "al inicio de la incapacidad"
+                "al inicio del evento"
             )
 
         fecha_hasta = salario["FechaHasta"]
 
         if (
             fecha_hasta is not None
-            and fecha_hasta < inicio
+            and fecha_hasta < referencia
         ):
 
             raise ValueError(
@@ -214,6 +223,20 @@ class LiquidacionIncapacidadesService:
     # 4. VALIDAR SECUENCIA DEL EVENTO
     # =====================================================
 
+    @staticmethod
+    def validar_continuidad_fechas(inicio, fin_anterior, origen):
+        """Valida el intervalo sin sumar dias de interrupcion al evento."""
+        interrupcion = (inicio - fin_anterior).days - 1
+        if interrupcion < 0:
+            raise ValueError("Las incapacidades tienen fechas superpuestas")
+        limite = 30 if origen == "EPS" else 0
+        if interrupcion > limite:
+            raise ValueError(
+                "La interrupcion entre incapacidades supera los 30 dias calendario"
+                if origen == "EPS" else
+                "La prorroga debe iniciar al dia siguiente de finalizar la incapacidad anterior"
+            )
+
     def obtener_dias_previos(self, fuentes):
 
         incapacidad = fuentes["incapacidad"]
@@ -247,6 +270,9 @@ class LiquidacionIncapacidadesService:
         origen_actual = self.obtener_origen(
             incapacidad["TipoIncapacidad"]
         )
+
+        if incapacidad["EsProrroga"] and origen_actual in ("PATERNIDAD", "MATERNIDAD"):
+            raise ValueError("Este tipo de licencia no admite prorrogas")
 
         if not any(
             fila["IdIncapacidadTrabajador"] == id_actual
@@ -406,26 +432,21 @@ class LiquidacionIncapacidadesService:
                         "superpuestas"
                     )
 
-                if (fila["FechaInicio"] - anterior["FechaFinal"]).days != 1:
-                    raise ValueError(
-                        "Las incapacidades anteriores del evento "
-                        "deben tener fechas consecutivas"
-                    )
+                self.validar_continuidad_fechas(
+                    fila["FechaInicio"], anterior["FechaFinal"], origen_actual
+                )
 
             dias_previos += dias
 
             anterior = fila
 
-        if (inicio_actual - anterior["FechaFinal"]).days != 1:
-            raise ValueError(
-                "La prorroga debe iniciar al dia siguiente "
-                "de finalizar la incapacidad anterior"
-            )
+        self.validar_continuidad_fechas(
+            inicio_actual, anterior["FechaFinal"], origen_actual
+        )
 
-        # Se acumulan dias registrados de una secuencia consecutiva.
-        # La continuidad clinica y la relacion de diagnosticos
-        # siguen pendientes de confirmacion por Nomina.
-        # Este resultado solo se utiliza en simulacion.
+        # Se acumulan solo dias registrados, sin sumar interrupciones.
+        # Se permiten diagnosticos diferentes dentro del evento.
+        # La asociacion no constituye una validacion clinica automatica.
 
         return dias_previos
 
@@ -513,9 +534,7 @@ class LiquidacionIncapacidadesService:
                 "IdParametroSalarioMinimo"
             ],
 
-            "FechaReferenciaSalarial": incapacidad[
-                "FechaInicio"
-            ],
+            "FechaReferenciaSalarial": fuentes["FechaReferenciaSalarial"],
 
             "SalarioBasico": salario[
                 "SalarioBasico"
@@ -637,13 +656,89 @@ class LiquidacionIncapacidadesService:
         })
         return preparacion
 
-    def liquidar(self, *args, **kwargs):
+    def liquidar(self, id_incapacidad, usuario, *, id_evento=None):
+        """Prepara y persiste dentro de la transaccion del llamador.
 
-        raise ValueError(
-            "Liquidacion definitiva deshabilitada. "
-            "Pendiente autorizacion de reglas financieras "
-            "y validacion integral en QA."
+        No cambia el estado, encola, confirma ni ejecuta servicios externos.
+        La lista de versiones del repositorio sigue siendo el bloqueo maestro.
+        """
+        from repositories.incapacidad_liquidacion_repo import (
+            VERSIONES_REGLA_AUTORIZADAS,
         )
+
+        version = "INC04-NOMINA-V1"
+        if version not in VERSIONES_REGLA_AUTORIZADAS:
+            raise ValueError("Liquidacion definitiva deshabilitada hasta validacion integral")
+        if type(id_incapacidad) is not int or id_incapacidad <= 0:
+            raise ValueError("Identificador de incapacidad invalido")
+        if not isinstance(usuario, str) or not usuario.strip():
+            raise ValueError("Usuario de liquidacion obligatorio")
+        if id_evento is not None and (type(id_evento) is not int or id_evento <= 0):
+            raise ValueError("Identificador de evento invalido")
+
+        inicial = self.repo._obtener_incapacidad_activa(id_incapacidad)
+        persona = inicial["IdRegistroPersonal"]
+        self.repo.bloquear_trabajador(persona)
+        incapacidad = self.repo.bloquear_incapacidad(id_incapacidad)
+        if incapacidad["IdRegistroPersonal"] != persona:
+            raise ValueError("El trabajador de la incapacidad cambio")
+        if str(incapacidad["Estado"] or "").strip().upper() != "REGISTRADA":
+            raise ValueError("Liquidacion inicial requiere incapacidad registrada")
+        if self.repo.obtener_historial_liquidaciones(id_incapacidad):
+            raise ValueError("La incapacidad ya tiene historial de liquidacion")
+
+        asociado = incapacidad["IdIncapacidadEvento"]
+        if asociado is not None and id_evento is not None and asociado != id_evento:
+            raise ValueError("La incapacidad ya pertenece a otro evento")
+        if incapacidad["EsProrroga"]:
+            if self.obtener_origen(incapacidad["TipoIncapacidad"]) in ("MATERNIDAD", "PATERNIDAD"):
+                raise ValueError("Este tipo de licencia no admite prorrogas")
+            elegido = asociado if asociado is not None else id_evento
+            if elegido is None:
+                raise ValueError("Seleccione un evento previo del aplicativo para la prorroga")
+        else:
+            if id_evento is not None and id_evento != asociado:
+                raise ValueError("Una incapacidad inicial requiere su propio evento")
+            elegido = asociado
+
+        with self.db.begin_nested():
+            if elegido is None:
+                fuentes = self.repo.obtener_fuentes(id_incapacidad)
+                self.validar_fuentes(fuentes)
+                evento = self.repo.crear_evento(
+                    persona, fuentes["salario"]["IdVinculacionLaboral"],
+                    incapacidad["FechaInicio"], usuario,
+                )
+                elegido = evento["IdIncapacidadEvento"]
+            self.repo.asociar_evento(id_incapacidad, elegido)
+            fuentes = self.repo.obtener_fuentes(id_incapacidad)
+            self.validar_fuentes(fuentes)
+            dias_previos = self.obtener_dias_previos(fuentes)
+            actual = fuentes["incapacidad"]
+            if actual["EsProrroga"]:
+                for previa in self.repo.obtener_incapacidades_evento(elegido):
+                    if previa["FechaInicio"] >= actual["FechaInicio"]:
+                        continue
+                    vigente = self.repo.obtener_liquidacion_vigente(previa["IdIncapacidadTrabajador"])
+                    if (vigente is None or vigente["VersionRegla"] not in VERSIONES_REGLA_AUTORIZADAS
+                            or vigente["FechaReferenciaSalarial"] != fuentes["FechaReferenciaSalarial"]
+                            or vigente["SalarioBasico"] != fuentes["salario"]["SalarioBasico"]
+                            or vigente["SalarioMinimo"] != fuentes["minimo"]["SalarioMinimo"]):
+                        raise ValueError("Antecedente sin liquidacion autorizada o con base salarial diferente")
+            reglas = Reglas(tasa_eps=Decimal("0.6667"), piso_al_50=True,
+                            redondeo="TOTAL", version=version)
+            resultado = calcular(
+                inicio=actual["FechaInicio"], fin=actual["FechaFinal"],
+                salario=fuentes["salario"]["SalarioBasico"],
+                minimo=fuentes["minimo"]["SalarioMinimo"],
+                tipo=actual["TipoIncapacidad"], prorroga=actual["EsProrroga"],
+                dias_previos=dias_previos, reglas=reglas,
+            )
+            self.repo.validar_integridad(actual, resultado)
+            return self.repo.guardar_liquidacion(
+                id_incapacidad, fuentes, resultado, usuario,
+                "Liquidacion inicial por aprobacion de Nomina",
+            )
 
     def reliquidar(self, *args, **kwargs):
         raise ValueError(

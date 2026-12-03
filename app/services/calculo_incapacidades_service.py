@@ -35,7 +35,7 @@ def calcular(
     Simula la liquidacion de una incapacidad.
 
     Los dias previos deben proceder de un evento validado.
-    El salario y el minimo corresponden a la fecha de inicio.
+    El salario y el minimo corresponden al inicio del evento original.
     No establece automaticamente relaciones entre eventos.
     """
 
@@ -76,11 +76,18 @@ def calcular(
         raise ValueError("Tasa EPS invalida")
 
     if (
-        reglas.redondeo not in ("DIA", "TRAMO")
+        reglas.redondeo not in ("DIA", "TRAMO", "TOTAL")
         or not reglas.version.strip()
         or type(reglas.piso_al_50) is not bool
     ):
         raise ValueError("Politica incompleta")
+
+    if not reglas.version.upper().startswith("SIMULACION") and (
+        reglas.tasa_eps != D("0.6667")
+        or not reglas.piso_al_50
+        or reglas.redondeo != "TOTAL"
+    ):
+        raise ValueError("Reglas definitivas requieren 66.67%, piso al 50% y redondeo TOTAL")
 
     # =====================================================
     # 2. VALIDACION DEL TIPO DE INCAPACIDAD
@@ -114,7 +121,10 @@ def calcular(
             "Dias incompatibles con tipo"
         )
 
-    if tipo in ("LICENCIA_MATERNA", "LICENCIA_PATERNA") and prorroga:
+    if tipo == "LICENCIA_PATERNA" and prorroga:
+        raise ValueError("La licencia de paternidad no admite prorrogas")
+
+    if tipo == "LICENCIA_MATERNA" and prorroga:
         raise ValueError(
             "Prorroga de licencia sin regla confirmada"
         )
@@ -242,6 +252,9 @@ def calcular(
         # 7. REDONDEO FINANCIERO
         # =================================================
 
+        # Redondeo acumulado por responsable: el detalle suma exactamente
+        # el total redondeado, sin redondear cada dia ni cada tramo aislado.
+        acumulados = {}
         for orden, t in enumerate(tramos, 1):
 
             t.pop("clave")
@@ -259,6 +272,16 @@ def calcular(
                     )
                     * t["Dias"]
                 )
+
+            elif reglas.redondeo == "TOTAL":
+                responsable = t["ResponsablePago"]
+                anterior = acumulados.get(responsable, D(0))
+                actual = anterior + v * t["Dias"]
+                t["ValorTramo"] = (
+                    actual.quantize(D(1), rounding=ROUND_HALF_UP)
+                    - anterior.quantize(D(1), rounding=ROUND_HALF_UP)
+                )
+                acumulados[responsable] = actual
 
             else:
 
