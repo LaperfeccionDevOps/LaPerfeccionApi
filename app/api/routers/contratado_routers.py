@@ -4,6 +4,9 @@ from sqlalchemy import text
 from infrastructure.db.deps import get_db
 from pydantic import BaseModel
 from datetime import datetime, timedelta
+from decimal import Decimal
+from infrastructure.security.auth_dependencies import get_current_user
+from repositories.gestion_salarial_repo import GestionSalarialRepo
 import traceback
 import logging
 
@@ -47,8 +50,163 @@ class ContratadoUpdate(BaseModel):
     IdRegistroPersonal: int
 
 
+def _asegurar_vinculacion_antes_de_contratar(
+    db: Session, id_registro: int, estado_anterior: int | None
+) -> dict | None:
+    """Respaldo del botón C cuando falta un ciclo inicial con empresa de RQ.
+
+    No crea ciclos para contrataciones legacy sin RQ ni sobre históricos
+    (posibles reintegros). La persona ya está bloqueada FOR UPDATE.
+    """
+    if estado_anterior not in (24, ESTADO_CONTRATADO):
+        return None
+
+    ciclo_existente = db.execute(
+        text("""
+            SELECT "IdVinculacionLaboral", "EstadoVinculacion",
+                   "IdEmpresaContratante"
+            FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id_registro
+            ORDER BY "NumeroCiclo" DESC, "IdVinculacionLaboral" DESC
+            LIMIT 1 FOR UPDATE;
+        """),
+        {"id_registro": id_registro},
+    ).mappings().first()
+    if ciclo_existente:
+        # Validar que un ciclo EN_PROCESO no vaya a activarse con la empresa
+        # equivocada si la RQ fue modificada despues de asociar al candidato.
+        if ciclo_existente["EstadoVinculacion"] == "EN_PROCESO":
+            empresas_ciclo = db.execute(
+                text("""
+                    SELECT DISTINCT rq."IdEmpresaContratante"
+                    FROM public."RQCandidato" rc
+                    JOIN public."RQOperaciones" rq
+                      ON rq."IdRQOperaciones" = rc."IdRQOperaciones"
+                    JOIN public."EmpresaContratante" ec
+                      ON ec."IdEmpresaContratante" = rq."IdEmpresaContratante"
+                    WHERE rc."IdRegistroPersonal" = :id_registro
+                      AND rc."Activo" = TRUE
+                      AND rq."TipoRQ" IN ('PERSONAL_NUEVO', 'REEMPLAZO')
+                      AND rq."IdEmpresaContratante" IS NOT NULL
+                      AND ec."Activo" = TRUE;
+                """),
+                {"id_registro": id_registro},
+            ).scalars().all()
+            if len(empresas_ciclo) > 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Hay RQ activas asociadas a distintas empresas.",
+                )
+            if empresas_ciclo:
+                id_empresa_rq = int(empresas_ciclo[0])
+                id_empresa_ciclo = ciclo_existente["IdEmpresaContratante"]
+                if id_empresa_ciclo is not None and int(id_empresa_ciclo) != id_empresa_rq:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="La empresa de la RQ no coincide con el ciclo EN_PROCESO.",
+                    )
+                if id_empresa_ciclo is None:
+                    db.execute(
+                        text("""
+                            UPDATE public."VinculacionLaboral"
+                            SET "IdEmpresaContratante" = :id_empresa,
+                                "FechaActualizacion" = NOW(),
+                                "UsuarioActualizacion" = 'contratacion'
+                            WHERE "IdVinculacionLaboral" = :id_vinculacion
+                              AND "EstadoVinculacion" = 'EN_PROCESO'
+                              AND "IdEmpresaContratante" IS NULL;
+                        """),
+                        {
+                            "id_empresa": id_empresa_rq,
+                            "id_vinculacion": ciclo_existente["IdVinculacionLaboral"],
+                        },
+                    )
+        # Nunca recrear ciclos historicos ni sobreescribir empresa diferente.
+        return {"accion": "CICLO_EXISTENTE_NO_MODIFICADO",
+                "IdVinculacionLaboral": int(ciclo_existente["IdVinculacionLaboral"])}
+
+    empresas = db.execute(
+        text("""
+            SELECT DISTINCT rq."IdEmpresaContratante"
+            FROM public."RQCandidato" rc
+            JOIN public."RQOperaciones" rq
+              ON rq."IdRQOperaciones" = rc."IdRQOperaciones"
+            JOIN public."EmpresaContratante" ec
+              ON ec."IdEmpresaContratante" = rq."IdEmpresaContratante"
+            WHERE rc."IdRegistroPersonal" = :id_registro
+              AND rc."Activo" = TRUE
+              AND rq."TipoRQ" IN ('PERSONAL_NUEVO', 'REEMPLAZO')
+              AND rq."IdEmpresaContratante" IS NOT NULL
+              AND ec."Activo" = TRUE;
+        """),
+        {"id_registro": id_registro},
+    ).scalars().all()
+    if len(empresas) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Hay RQ activas asociadas a distintas empresas. "
+                "No es seguro crear el ciclo laboral automáticamente."
+            ),
+        )
+    if not empresas:
+        return {"accion": "SIN_RQ_UNIVOCA", "IdVinculacionLaboral": None}
+
+    # No interpretar como contratación NUEVA a un retirado o migrado
+    # cuyo ciclo histórico todavía no se haya cargado en QA.
+    antecedente_laboral = db.execute(
+        text("""
+            SELECT (
+                EXISTS (
+                    SELECT 1 FROM public."RetiroLaboral"
+                    WHERE "IdRegistroPersonal" = :id_registro
+                )
+                OR EXISTS (
+                    SELECT 1 FROM public."RegistroPersonal"
+                    WHERE "IdRegistroPersonal" = :id_registro
+                      AND "FechaIngresoHistorica" IS NOT NULL
+                )
+            ) AS "EsHistorico";
+        """),
+        {"id_registro": id_registro},
+    ).scalar()
+    if antecedente_laboral:
+        return {"accion": "HISTORICO_NO_MODIFICADO", "IdVinculacionLaboral": None}
+
+    id_empresa = int(empresas[0])
+    nuevo_ciclo = db.execute(
+        text("""
+            INSERT INTO public."VinculacionLaboral"
+            (
+                "IdRegistroPersonal", "NumeroCiclo", "TipoVinculacion",
+                "EstadoVinculacion", "FechaInicioProceso", "FechaIngreso",
+                "FechaRetiro", "IdCargo", "IdCliente", "Salario",
+                "IdTipoContrato", "FechaCreacion", "FechaActualizacion",
+                "UsuarioActualizacion", "IdEmpresaContratante"
+            )
+            VALUES
+            (
+                :id_registro, 1, 'NUEVO', 'EN_PROCESO', NOW(),
+                NULL, NULL, NULL, NULL, NULL, NULL,
+                NOW(), NOW(), 'contratacion', :id_empresa
+            )
+            RETURNING "IdVinculacionLaboral";
+        """),
+        {"id_registro": id_registro, "id_empresa": id_empresa},
+    ).scalar_one()
+    return {
+        "accion": "CICLO_CREADO_DESDE_RQ",
+        "IdVinculacionLaboral": int(nuevo_ciclo),
+        "IdEmpresaContratante": id_empresa,
+    }
+
+
 @router.put("/contratado")
-def marcar_contratado(payload: ContratadoUpdate, db: Session = Depends(get_db)):
+def marcar_contratado(
+    payload: ContratadoUpdate,
+    db: Session = Depends(get_db),
+    usuario_actual=Depends(get_current_user),
+):
     try:
         logger.info("=== INICIO /api/contratado ===")
         logger.info(f"IdRegistroPersonal: {payload.IdRegistroPersonal}")
@@ -160,66 +318,202 @@ def marcar_contratado(payload: ContratadoUpdate, db: Session = Depends(get_db)):
                 "No se registra historial porque el aspirante ya estaba en estado 25."
             )
 
+        # Respaldo para flujos que llegaron a 24/25 sin vinculación inicial.
+        # Si existe una RQ inequívoca, crea el ciclo antes de activarlo.
+        # Los históricos y reintegros se conservan sin alteraciones.
+        vinculacion_respaldo = _asegurar_vinculacion_antes_de_contratar(
+            db, payload.IdRegistroPersonal, estado_anterior
+        )
+        if vinculacion_respaldo:
+            logger.info(f"Respaldo vinculación desde RQ: {vinculacion_respaldo}")
+
         # ------------------------------------------------------------
-        # 3.1. Cerrar el ciclo de REINTEGRO cuando la contratación
+        # 3.1. Consolidar el ciclo laboral actual cuando la contratación
         #      llega al estado CONTRATADO.
         #
-        #      Este ajuste es intencionalmente limitado:
+        #      Aplica tanto para:
+        #      - NUEVO / EN_PROCESO
+        #      - REINTEGRO / EN_PROCESO
+        #
+        #      Reglas de seguridad:
         #      - solo aplica al trabajador actual;
-        #      - solo aplica a TipoVinculacion = REINTEGRO;
-        #      - solo aplica a EstadoVinculacion = EN_PROCESO;
-        #      - solo toma el ciclo abierto más reciente;
+        #      - solo toma el ciclo EN_PROCESO más reciente;
         #      - no modifica ciclos históricos;
-        #      - no modifica contrataciones normales;
+        #      - no modifica IdEmpresaContratante;
+        #      - conserva NumeroCiclo y TipoVinculacion;
+        #      - toma FechaIngreso e IdTipoContrato de ContratacionBasica;
+        #      - toma IdCargo, IdCliente y Salario de la asignación actual;
         #      - queda dentro de la misma transacción del botón C.
         # ------------------------------------------------------------
-        reintegro_activado = db.execute(
+        ciclo_activado = db.execute(
             text("""
-                UPDATE public."VinculacionLaboral"
-                SET
-                    "EstadoVinculacion" = 'ACTIVO',
-                    "FechaActualizacion" = NOW(),
-                    "UsuarioActualizacion" = 'contratacion'
-                WHERE "IdVinculacionLaboral" = (
+                WITH ciclo_actual AS (
                     SELECT vl."IdVinculacionLaboral"
                     FROM public."VinculacionLaboral" vl
                     WHERE vl."IdRegistroPersonal" = :id_registro
-                      AND vl."TipoVinculacion" = 'REINTEGRO'
+                      AND vl."TipoVinculacion" IN ('NUEVO', 'REINTEGRO')
                       AND vl."EstadoVinculacion" = 'EN_PROCESO'
                     ORDER BY
                         vl."NumeroCiclo" DESC,
                         vl."IdVinculacionLaboral" DESC
                     LIMIT 1
+                    FOR UPDATE
+                ),
+                contratacion_actual AS (
+                    SELECT
+                        cb."FechaIngreso",
+                        cb."IdTipoContrato"
+                    FROM public."ContratacionBasica" cb
+                    WHERE cb."IdRegistroPersonal" = :id_registro
+                    ORDER BY cb."IdContratacionBasica" DESC
+                    LIMIT 1
+                ),
+                asignacion_actual AS (
+                    SELECT
+                        acc."IdCargo",
+                        acc."IdCliente",
+                        acc."Salario"
+                    FROM public."AsignacionCargoCliente" acc
+                    WHERE acc."IdRegistroPersonal" = :id_registro
+                    ORDER BY acc."IdAsignacionCargoCliente" DESC
+                    LIMIT 1
                 )
+                UPDATE public."VinculacionLaboral" vl
+                SET
+                    "FechaIngreso" = COALESCE(
+                        ca."FechaIngreso",
+                        vl."FechaIngreso"
+                    ),
+                    "IdCargo" = COALESCE(
+                        aa."IdCargo",
+                        vl."IdCargo"
+                    ),
+                    "IdCliente" = COALESCE(
+                        aa."IdCliente",
+                        vl."IdCliente"
+                    ),
+                    "Salario" = COALESCE(
+                        aa."Salario",
+                        vl."Salario"
+                    ),
+                    "IdTipoContrato" = COALESCE(
+                        ca."IdTipoContrato",
+                        vl."IdTipoContrato"
+                    ),
+                    "EstadoVinculacion" = 'ACTIVO',
+                    "FechaActualizacion" = NOW(),
+                    "UsuarioActualizacion" = 'contratacion'
+                FROM ciclo_actual cc
+                LEFT JOIN contratacion_actual ca ON TRUE
+                LEFT JOIN asignacion_actual aa ON TRUE
+                WHERE vl."IdVinculacionLaboral" = cc."IdVinculacionLaboral"
                 RETURNING
-                    "IdVinculacionLaboral",
-                    "IdRegistroPersonal",
-                    "NumeroCiclo",
-                    "TipoVinculacion",
-                    "EstadoVinculacion",
-                    "FechaIngreso",
-                    "FechaRetiro",
-                    "FechaActualizacion",
-                    "UsuarioActualizacion";
+                    vl."IdVinculacionLaboral",
+                    vl."IdRegistroPersonal",
+                    vl."NumeroCiclo",
+                    vl."TipoVinculacion",
+                    vl."EstadoVinculacion",
+                    vl."FechaIngreso",
+                    vl."FechaRetiro",
+                    vl."IdCargo",
+                    vl."IdCliente",
+                    vl."Salario",
+                    vl."IdTipoContrato",
+                    vl."IdEmpresaContratante",
+                    vl."FechaActualizacion",
+                    vl."UsuarioActualizacion";
             """),
             {
                 "id_registro": payload.IdRegistroPersonal,
             },
         ).mappings().first()
 
-        if reintegro_activado:
+        if ciclo_activado:
             logger.info(
-                "Ciclo de reintegro activado al contratar: "
-                f"{dict(reintegro_activado)}"
+                "Ciclo laboral activado al contratar: "
+                f"{dict(ciclo_activado)}"
             )
         else:
             logger.info(
-                "No existe ciclo REINTEGRO / EN_PROCESO para activar. "
-                "Se conserva el flujo normal de contratación."
+                "No existe ciclo NUEVO/REINTEGRO EN_PROCESO para activar. "
+                "Se conserva compatibilidad con registros históricos."
             )
 
+        # GS-10.3: historial inicial exclusivamente para nuevas contrataciones.
+        # RegistroPersonal ya está bloqueado dentro de esta transacción.
+        if (
+            estado_anterior == 24
+            and ciclo_activado
+            and ciclo_activado["TipoVinculacion"] == "NUEVO"
+            and ciclo_activado["NumeroCiclo"] == 1
+        ):
+            fecha_ingreso = ciclo_activado["FechaIngreso"]
+            salario = ciclo_activado["Salario"]
+            if isinstance(fecha_ingreso, datetime):
+                fecha_ingreso = fecha_ingreso.date()
+            if (
+                fecha_ingreso is None
+                or salario is None
+                or not Decimal(str(salario)).is_finite()
+                or Decimal(str(salario)) <= 0
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="La contratación no tiene salario o fecha de ingreso válidos.",
+                )
+
+            repo_salarial = GestionSalarialRepo(db)
+            historial = repo_salarial.obtener_historial_salarial(
+                payload.IdRegistroPersonal
+            )
+            if historial:
+                # No sobrescribir ni extender vigencias preexistentes.
+                if not any(
+                    h["IdVinculacionLaboral"] == ciclo_activado["IdVinculacionLaboral"]
+                    and h["FechaDesde"] == fecha_ingreso
+                    and h["SalarioBasico"] == Decimal(str(salario))
+                    and h["FuenteSalario"] == "CONTRATACION"
+                    for h in historial
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Existe historial salarial previo incompatible. Requiere revisión de Nómina.",
+                    )
+            else:
+                repo_salarial.registrar_historial_salarial(
+                    payload.IdRegistroPersonal,
+                    ciclo_activado["IdVinculacionLaboral"],
+                    Decimal(str(salario)),
+                    fecha_ingreso,
+                    "CONTRATACION",
+                    "Salario inicial de contratación",
+                    usuario_actual["usuario"].NombreUsuario,
+                )
+
+        # GS-10.4: historial independiente para cada reintegro confirmado.
+        if ciclo_activado and ciclo_activado["TipoVinculacion"] == "REINTEGRO":
+            if estado_anterior != 24:
+                raise HTTPException(status_code=409, detail="El reintegro debe confirmarse desde Contratación.")
+            fecha_ingreso = ciclo_activado["FechaIngreso"]
+            salario = ciclo_activado["Salario"]
+            if isinstance(fecha_ingreso, datetime):
+                fecha_ingreso = fecha_ingreso.date()
+            if (fecha_ingreso is None or salario is None
+                    or not Decimal(str(salario)).is_finite()
+                    or Decimal(str(salario)) <= 0):
+                raise HTTPException(status_code=409, detail="El reintegro no tiene salario o fecha válidos.")
+            try:
+                GestionSalarialRepo(db).registrar_historial_reintegro(
+                    payload.IdRegistroPersonal,
+                    ciclo_activado["IdVinculacionLaboral"],
+                    Decimal(str(salario)), fecha_ingreso,
+                    usuario_actual["usuario"].NombreUsuario,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
         # UPDATE de RegistroPersonal, INSERT del historial y, cuando aplica,
-        # activación del ciclo de reintegro quedan confirmados juntos
+        # consolidación/activación del ciclo laboral quedan confirmados juntos
         # en la misma transacción.
         db.commit()
         logger.info("Commit BD exitoso")
@@ -308,6 +602,7 @@ def marcar_contratado(payload: ContratadoUpdate, db: Session = Depends(get_db)):
             "message": "Aspirante marcado como CONTRATADO.",
             "data": updated,
             "historialContratacionRegistrado": historial_contratacion_registrado,
+            "vinculacionRQ": vinculacion_respaldo,
             "estadoAnterior": estado_anterior,
             "nuevoEstado": ESTADO_CONTRATADO,
             "archivoGenerado": nombre_archivo,
