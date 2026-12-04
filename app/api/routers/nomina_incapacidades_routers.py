@@ -2550,6 +2550,141 @@ def simular_liquidacion_nomina(
     return resultado
 
 
+# INC-01: un expediente documental por incapacidad aprobada.
+def _guardar_consolidado_carpeta_activos(db, id_incapacidad):
+    from pathlib import Path
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+    from reportlab.lib.colors import HexColor
+
+    datos = db.execute(text("""
+        SELECT i.*, rp."Nombres", rp."Apellidos", rp."NumeroIdentificacion",
+               vl."IdVinculacionLaboral", ec."Codigo" AS "CodigoEmpresa",
+               ec."Nombre" AS "Empresa"
+        FROM public."IncapacidadTrabajador" i
+        JOIN public."RegistroPersonal" rp ON rp."IdRegistroPersonal" = i."IdRegistroPersonal"
+        LEFT JOIN public."IncapacidadEvento" ev
+          ON ev."IdIncapacidadEvento" = i."IdIncapacidadEvento"
+         AND ev."IdRegistroPersonal" = i."IdRegistroPersonal"
+        LEFT JOIN public."VinculacionLaboral" vl
+          ON vl."IdVinculacionLaboral" = ev."IdVinculacionLaboral"
+         AND vl."IdRegistroPersonal" = i."IdRegistroPersonal"
+        LEFT JOIN public."EmpresaContratante" ec
+          ON ec."IdEmpresaContratante" = vl."IdEmpresaContratante"
+        WHERE i."IdIncapacidadTrabajador" = :id AND i."Activo" = TRUE
+        FOR UPDATE OF i
+    """), {"id": id_incapacidad}).mappings().first()
+    if not datos or datos["Estado"] not in {
+        "APROBADA", "RADICADO", "PAGADO", "SIN RECOBRO", "SIN_RECOBRO",
+        "EN PROCESO DE PAGO", "NEGADO", "PENDIENTE RADICACION"
+    }:
+        raise HTTPException(409, "La incapacidad no está aprobada o no está disponible.")
+    ciclo = datos["IdVinculacionLaboral"]
+    codigo = str(datos["CodigoEmpresa"] or "").strip().upper()
+    if not ciclo or codigo not in {"ALP", "MI"}:
+        raise HTTPException(409, "No se identificó el ciclo laboral y la empresa del evento de incapacidad.")
+    parametros = {"persona": datos["IdRegistroPersonal"], "ciclo": ciclo,
+                  "patron": f"Incapacidad_{id_incapacidad}_%"}
+    existentes = db.execute(text("""
+        SELECT d."IdDocumento", d."Nombre", r."IdVinculacionLaboral",
+               octet_length(d."DocumentoCargado") AS longitud
+        FROM public."Documentos" d
+        JOIN public."RelacionTipoDocumentacion" r ON r."IdDocumento" = d."IdDocumento"
+        WHERE d."IdTipoDocumentacion" = 77 AND r."IdRegistroPersonal" = :persona
+          AND left(d."Nombre", length(:patron)-1) = left(:patron, length(:patron)-1)
+        FOR UPDATE OF d, r
+    """), parametros).mappings().all()
+    if existentes:
+        if len(existentes) != 1 or existentes[0]["IdVinculacionLaboral"] != ciclo or not existentes[0]["longitud"]:
+            raise HTTPException(409, "Existe un consolidado inconsistente; requiere revisión documental.")
+        return int(existentes[0]["IdDocumento"])
+    soportes = db.execute(text("""
+        SELECT "TipoDocumento", "NombreArchivo", "Formato", "MimeType", "DocumentoCargado"
+        FROM public."DocumentoIncapacidadTrabajador"
+        WHERE "IdIncapacidadTrabajador" = :id AND "Activo" = TRUE
+        ORDER BY "IdDocumentoIncapacidadTrabajador" ASC
+        FOR UPDATE
+    """), {"id": id_incapacidad}).mappings().all()
+    if not soportes:
+        raise HTTPException(422, "La incapacidad no tiene soportes activos.")
+    # Validar cada soporte individualmente, incluso si tiene cero páginas.
+    pdfs = [_construir_pdf_consolidado([soporte]) for soporte in soportes]
+    logo = Path(__file__).resolve().parents[2] / "assets" / "comunicaciones" / (
+        "LOGO_MANTENER_INGENIERIA.png" if codigo == "MI" else "LOGO_EMPRESA_NIT.png")
+    if not logo.is_file():
+        raise HTTPException(409, "No se encontró el logo de la empresa contratante.")
+    portada = BytesIO()
+    c = canvas.Canvas(portada, pagesize=A4)
+    ancho, alto = A4
+    c.drawImage(ImageReader(str(logo)), 42, alto-125, width=170, height=82,
+                preserveAspectRatio=True, anchor="c", mask="auto")
+    c.setFillColor(HexColor("#174B43"))
+    c.setFont("Helvetica-Bold", 17)
+    c.drawString(42, alto-155, "SOPORTES DE INCAPACIDAD")
+    c.setFont("Helvetica-Bold", 13)
+    c.drawString(42, alto-180, f"Incapacidad N.º {id_incapacidad}")
+    def fecha(valor):
+        return valor.strftime("%d/%m/%Y") if valor else "No registrada"
+    campos = [
+        ("Empresa", datos["Empresa"]),
+        ("Trabajador", f'{datos["Nombres"] or ""} {datos["Apellidos"] or ""}'),
+        ("Identificación", datos["NumeroIdentificacion"]),
+        ("Inicio", fecha(datos["FechaInicio"])), ("Fin", fecha(datos["FechaFinal"])),
+        ("Días", datos["DiasIncapacidad"]), ("Prórroga", "Sí" if datos["EsProrroga"] else "No"),
+        ("Aprobación", fecha(datos["FechaGestionNomina"])),
+        ("Usuario de gestión", datos["UsuarioGestionNomina"]),
+        ("Total de soportes", len(soportes)),
+    ]
+    from reportlab.lib.utils import simpleSplit
+    y = alto-215
+    c.setFillColor(HexColor("#222222"))
+    c.setFont("Helvetica", 11)
+    for etiqueta, valor in campos:
+        for linea in simpleSplit(f"{etiqueta}: {valor}", "Helvetica", 11, ancho-84):
+            c.drawString(42, y, linea); y -= 16
+        y -= 5
+    y -= 12
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(42, y, "Contenido documental"); y -= 24
+    c.setFont("Helvetica", 10)
+    for n, soporte in enumerate(soportes, 1):
+        for linea in simpleSplit(f'{n:02d}. {soporte["TipoDocumento"] or "Soporte"} - {soporte["NombreArchivo"] or ""}', "Helvetica", 10, ancho-84):
+            if y < 60:
+                c.showPage(); c.setFont("Helvetica", 10); y = alto-50
+            c.drawString(42, y, linea); y -= 15
+    c.save()
+    partes = [{"NombreArchivo": "portada.pdf", "Formato": "pdf", "MimeType": "application/pdf", "DocumentoCargado": portada.getvalue()}]
+    partes.extend({"NombreArchivo": "soporte.pdf", "Formato": "pdf", "MimeType": "application/pdf", "DocumentoCargado": pdf} for pdf in pdfs)
+    contenido = _construir_pdf_consolidado(partes)
+    nombre = f'Incapacidad_{id_incapacidad}_{datos["FechaInicio"]:%Y-%m-%d}_al_{datos["FechaFinal"]:%Y-%m-%d}.pdf'
+    id_doc = db.execute(text("""
+        INSERT INTO public."Documentos" ("IdTipoDocumentacion", "DocumentoCargado", "Formato", "Nombre", "FechaCreacion", "FechaActualizacion")
+        VALUES (77, :contenido, 'application/pdf', :nombre, NOW(), NOW())
+        RETURNING "IdDocumento"
+    """), {"contenido": contenido, "nombre": nombre}).scalar_one()
+    db.execute(text("""
+        INSERT INTO public."RelacionTipoDocumentacion" ("IdRegistroPersonal", "IdDocumento", "IdVinculacionLaboral")
+        VALUES (:persona, :documento, :ciclo)
+    """), {"persona": parametros["persona"], "documento": id_doc, "ciclo": ciclo})
+    return int(id_doc)
+
+
+@router.post("/{id_incapacidad}/consolidado-carpeta-digital")
+def recuperar_consolidado_carpeta_digital(id_incapacidad: int, db: Session = Depends(get_db), usuario_actual=Depends(get_current_user)):
+    _validar_gestion_nomina(usuario_actual)
+    try:
+        id_documento = _guardar_consolidado_carpeta_activos(db, id_incapacidad)
+        db.commit()
+        return {"success": True, "id_documento": id_documento}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(500, "No fue posible recuperar el consolidado documental.") from exc
+
+
 @router.put("/{id_incapacidad}/aprobar")
 def aprobar_incapacidad_nomina(
     id_incapacidad: int,
@@ -2613,6 +2748,7 @@ def aprobar_incapacidad_nomina(
         if not fila:
             _resolver_incapacidad_no_actualizada(db, id_incapacidad)
 
+        _guardar_consolidado_carpeta_activos(db, id_incapacidad)
         encolar_incapacidad(db, id_incapacidad)
         db.commit()
     except HTTPException:
