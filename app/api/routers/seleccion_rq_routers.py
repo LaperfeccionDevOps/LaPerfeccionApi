@@ -822,12 +822,13 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                     raise ValueError("Dimensiones de PDF invalidas")
                 # Ajuste visual: logo mayor y aprovechamiento del espacio superior.
                 # Se conserva toda la pagina original y su copia adjunta.
-                franja = 66.0
+                es_alp = int(id_empresa) == 1
+                franja = 90.0 if es_alp else 66.0
                 escala = (alto - franja) / alto
                 # El tratamiento tiene un encabezado original amplio. Subir
                 # el contenido solo dentro de la franja reservada, sin recortarlo.
                 if int(doc["IdTipoDocumentacion"]) == 73:
-                    franja = 20.0
+                    franja = 0.0 if es_alp else 20.0
                     escala = (alto - franja) / alto
                     # El logo se ubica en el espacio blanco original; validar en QA.
 
@@ -839,7 +840,10 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                 destino.merge_transformed_page(pagina, transformacion)
                 capa = BytesIO()
                 lienzo = canvas.Canvas(capa, pagesize=(ancho, alto))
-                factor = min(205.0 / iw, 52.0 / ih, (ancho - 48.0) / iw)
+                # ALP: ampliar el logo sin deformarlo; MI conserva su formato.
+                ancho_logo = 287.0 if es_alp else 205.0
+                alto_logo = 72.8 if es_alp else 52.0
+                factor = min(ancho_logo / iw, alto_logo / ih, (ancho - 48.0) / iw)
                 lienzo.drawImage(imagen, 24, alto - 8 - ih * factor,
                                  width=iw * factor, height=ih * factor, mask="auto")
                 lienzo.save()
