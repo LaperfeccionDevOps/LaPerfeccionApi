@@ -105,7 +105,8 @@ def obtener_empresa_contratante(
 def obtener_empresa_contratante_desde_rq(
     db: Session,
     id_registro_personal: int,
-) -> dict:
+    permitir_sin_rq: bool = False,
+) -> dict | None:
     """
     Aspirantes sin VinculacionLaboral: consulta la única RQ activa de la
     persona. La empresa se toma de RQOperaciones, jamás del ID enviado
@@ -136,6 +137,8 @@ def obtener_empresa_contratante_desde_rq(
     ).mappings().all()
 
     if not rows:
+        if permitir_sin_rq:
+            return None
         raise HTTPException(
             status_code=409,
             detail=(
@@ -191,7 +194,24 @@ def resolver_empresa_para_documento(db: Session, body: DocumentoRequest) -> dict
                     "IdRegistroPersonal y una RQ activa."
                 ),
             )
-        empresa = obtener_empresa_contratante_desde_rq(db, id_persona)
+        empresa = obtener_empresa_contratante_desde_rq(
+            db, id_persona,
+            permitir_sin_rq=(body.tipo in {"tratamiento_datos", "entrevista", "referencias"}
+                             and id_empresa_cliente is None),
+        )
+        if empresa is None:
+            # Solo aspirantes en selección sin ciclo laboral: no ocultar
+            # vinculaciones existentes ni asociaciones inconsistentes.
+            elegible = db.execute(text('''SELECT EXISTS (
+                SELECT 1 FROM public."RegistroPersonal" rp
+                WHERE rp."IdRegistroPersonal" = :id
+                  AND rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 26, 27, 28)
+                  AND NOT EXISTS (SELECT 1 FROM public."VinculacionLaboral" vl
+                      WHERE vl."IdRegistroPersonal" = rp."IdRegistroPersonal")
+            )'''), {"id": id_persona}).scalar()
+            if not elegible:
+                raise HTTPException(status_code=409, detail="No se pudo confirmar un aspirante sin empresa asignada.")
+            return {"Codigo": "", "Nombre": "", "Logo": None, "SinAsignar": True}
 
     # Si el frontend suministra empresa, solo funciona como validación
     # adicional: jamás puede reemplazar el resultado de la base de datos.
@@ -279,7 +299,12 @@ def preparar_datos_empresa(
 
     # Convertimos el logo seleccionado por la empresa a Base64.
     # Así wkhtmltopdf no tiene que resolver rutas locales file:///.
-    logo_data_uri = ""
+    # GIF transparente de 1 píxel: evita el icono de imagen rota en
+    # wkhtmltopdf sin mostrar ningún logotipo ni cambiar la plantilla.
+    logo_data_uri = (
+        "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        if empresa.get("SinAsignar") else ""
+    )
 
     if logo_relativo:
         if not os.path.isfile(logo_absoluto):
@@ -639,79 +664,121 @@ def colocar_fecha_fuera_tablas_entrevista(html: str, fecha: str) -> str:
     return html + pie
 
 
+async def generar_documento_pdf_interno(
+    body: DocumentoRequest,
+    db: Session,
+    *,
+    estricto: bool = True,
+):
+    """Genera el PDF con la sesión del llamador, sin commit independiente."""
+
+    # VAL-04.1: el registro inicial todavía no tiene persona ni RQ.
+    # Esta excepción aplica exclusivamente al tratamiento de datos inicial.
+    if (
+        body.tipo == "tratamiento_datos"
+        and body.IdRegistroPersonal is None
+        and body.IdVinculacionLaboral is None
+        and body.IdEmpresaContratante is None
+    ):
+        datos = body.datos.get("additionalProp1", body.datos)
+        if not isinstance(datos, dict):
+            raise HTTPException(status_code=422, detail="Datos de autorización inválidos.")
+        campos = ("NOMBRES", "TIPO_IDENTIFICACION", "NUMERO_IDENTIFICACION", "FECHA_FIRMA", "EMAIL")
+        if any(not str(datos.get(campo) or "").strip() for campo in campos):
+            raise HTTPException(status_code=422, detail="Faltan datos de la autorización inicial.")
+        firma = datos.get("FIRMA")
+        if not isinstance(firma, str) or not firma.startswith("data:image/png;base64,"):
+            raise HTTPException(status_code=422, detail="Se requiere la firma digital PNG.")
+        try:
+            firma_bytes = base64.b64decode(firma.split(",", 1)[1], validate=True)
+            if not firma_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("Firma inválida")
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Firma digital inválida.")
+        # Registro inicial: autorización de ambas entidades, sin logo.
+        datos_seguros = {campo: escape_html(str(datos[campo])) for campo in campos}
+        datos_seguros["FIRMA"] = firma
+        datos_documento = preparar_datos_empresa(
+            datos_seguros,
+            {"Codigo": "", "Nombre": "", "Logo": None, "SinAsignar": True},
+        )
+        datos_documento["EMPRESA_CODIGO"] = ""
+        datos_documento["EMPRESA_NOMBRE"] = "ASEOS LA PERFECCIÓN S.A.S. Y MANTENER INGENIERÍA"
+        datos_documento["EMPRESA_RAZON_SOCIAL"] = datos_documento["EMPRESA_NOMBRE"]
+        datos_documento["EMPRESA_IDENTIFICACION"] = ""
+    else:
+        # Se conserva la resolución estricta por ciclo o RQ activa.
+        empresa = resolver_empresa_para_documento(db, body)
+        print("EMPRESA CONTRATANTE DOCUMENTO:", empresa)
+        datos_documento = preparar_datos_empresa(body.datos, empresa)
+        if empresa.get("SinAsignar") and body.tipo == "tratamiento_datos":
+            datos_documento["EMPRESA_CODIGO"] = ""
+            datos_documento["EMPRESA_NOMBRE"] = "ASEOS LA PERFECCIÓN S.A.S. Y MANTENER INGENIERÍA"
+            datos_documento["EMPRESA_RAZON_SOCIAL"] = datos_documento["EMPRESA_NOMBRE"]
+            datos_documento["EMPRESA_IDENTIFICACION"] = ""
+    # También aplica al tratamiento inicial, sin persona registrada.
+    datos_documento["LOGO2"] = datos_documento["LOGO"]
+
+    # 3. Generar el HTML con la plantilla correspondiente.
+    html_modificado = DocumentoFactory.crear_documento(
+        body.tipo,
+        datos_documento
+    )
+
+    # Solo para entrevistas: el sello proviene de la BD y NO del reloj
+    # del navegador ni de la fecha de descarga.
+    if body.tipo == 'entrevista':
+        # Un problema al consultar la auditoría NUNCA debe impedir
+        # generar el PDF ni guardar la entrevista (67).
+        # El SAVEPOINT recupera la transacción si PostgreSQL rechaza la consulta.
+        fecha_guardado = None
+        try:
+            with db.begin_nested():
+                fecha_auditada = obtener_ultimo_guardado_entrevista(db, body)
+            fecha_guardado = fecha_entrevista_formato_colombia(fecha_auditada)
+        except Exception as error_fecha:
+            print('[PDF entrevista] No se pudo leer fecha de guardado:', str(error_fecha))
+        if not fecha_guardado:
+            # Fallback de presentación: mismo valor que muestra el historial
+            # del aspirante (ya conocido ANTES de solicitar el PDF).
+            # NO es la hora actual ni se calcula durante la descarga.
+            datos_entrada = body.datos.get('additionalProp1', body.datos)
+            if isinstance(datos_entrada, dict):
+                fecha_historial = datos_entrada.get('FECHA_ULTIMO_GUARDADO')
+                fecha_guardado = fecha_entrevista_formato_colombia(fecha_historial)
+            if fecha_guardado:
+                print('[PDF entrevista][fecha] Se usó el último guardado mostrado en historial.')
+            else:
+                print('[PDF entrevista][fecha] Sin fecha de guardado verificable; no se agrega sello.')
+        if fecha_guardado:
+            html_modificado = colocar_fecha_fuera_tablas_entrevista(
+                html_modificado, fecha_guardado
+            )
+
+    print(
+        "HTML modificado generado:\n"
+        f"{html_modificado[:200]}..."
+    )
+
+    # 4. Convertir el HTML final a PDF.
+    html_request = {
+        "html": html_modificado,
+        "tipo": body.tipo
+    }
+
+    resultado = await html_to_pdf_base64(html_request)
+    if estricto and isinstance(resultado, JSONResponse):
+        raise HTTPException(status_code=resultado.status_code, detail="No se pudo generar el PDF de Selección.")
+    return resultado
+
+
 @router.post("/descargar-documento-pdf")
 async def descargar_documento_pdf(
     body: DocumentoRequest,
     db: Session = Depends(get_db)
 ):
     try:
-
-        # 1. Con vinculación laboral: empresa del ciclo.
-        #    Sin ella: empresa de la RQ activa del aspirante.
-        empresa = resolver_empresa_para_documento(db, body)
-
-        print(
-            "EMPRESA CONTRATANTE DOCUMENTO:",
-            empresa
-        )
-
-        # 2. Incorporar la información de la empresa
-        #    dentro de los datos que utilizará la plantilla.
-        datos_documento = preparar_datos_empresa(
-            body.datos,
-            empresa
-        )
-
-        # 3. Generar el HTML con la plantilla correspondiente.
-        html_modificado = DocumentoFactory.crear_documento(
-            body.tipo,
-            datos_documento
-        )
-
-        # Solo para entrevistas: el sello proviene de la BD y NO del reloj
-        # del navegador ni de la fecha de descarga.
-        if body.tipo == 'entrevista':
-            # Un problema al consultar la auditoría NUNCA debe impedir
-            # generar el PDF ni guardar la entrevista (67).
-            # El SAVEPOINT recupera la transacción si PostgreSQL rechaza la consulta.
-            fecha_guardado = None
-            try:
-                with db.begin_nested():
-                    fecha_auditada = obtener_ultimo_guardado_entrevista(db, body)
-                fecha_guardado = fecha_entrevista_formato_colombia(fecha_auditada)
-            except Exception as error_fecha:
-                print('[PDF entrevista] No se pudo leer fecha de guardado:', str(error_fecha))
-            if not fecha_guardado:
-                # Fallback de presentación: mismo valor que muestra el historial
-                # del aspirante (ya conocido ANTES de solicitar el PDF).
-                # NO es la hora actual ni se calcula durante la descarga.
-                datos_entrada = body.datos.get('additionalProp1', body.datos)
-                if isinstance(datos_entrada, dict):
-                    fecha_historial = datos_entrada.get('FECHA_ULTIMO_GUARDADO')
-                    fecha_guardado = fecha_entrevista_formato_colombia(fecha_historial)
-                if fecha_guardado:
-                    print('[PDF entrevista][fecha] Se usó el último guardado mostrado en historial.')
-                else:
-                    print('[PDF entrevista][fecha] Sin fecha de guardado verificable; no se agrega sello.')
-            if fecha_guardado:
-                html_modificado = colocar_fecha_fuera_tablas_entrevista(
-                    html_modificado, fecha_guardado
-                )
-
-        print(
-            "HTML modificado generado:\n"
-            f"{html_modificado[:200]}..."
-        )
-
-        # 4. Convertir el HTML final a PDF.
-        html_request = {
-            "html": html_modificado,
-            "tipo": body.tipo
-        }
-
-        return await html_to_pdf_base64(
-            html_request
-        )
+        return await generar_documento_pdf_interno(body, db, estricto=False)
 
     except HTTPException:
         raise

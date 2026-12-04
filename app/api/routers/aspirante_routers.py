@@ -992,7 +992,8 @@ def actualizar_estado_aspirante(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(
                         "No es posible avanzar a contratación. "
-                        "Debe tener cargo, cliente y salario completos."
+                        "Complete el cargo, cliente y salario y oprima el botón Guardar "
+                        "en Asignación de Cargo y Cliente, incluso si los datos ya aparecen diligenciados desde la RQ. Luego intente avanzar nuevamente."
                     ),
                 )
 
@@ -1299,6 +1300,7 @@ def obtener_detalle_aspirante_por_ciclos(
                 rp."Nombres",
                 rp."Apellidos",
                 rp."IdEstadoProceso",
+                rp."FechaIngresoHistorica",
                 rp."FechaCreacion",
                 rp."FechaActualizacion",
                 rp."UsuarioActualizacion"
@@ -1332,6 +1334,7 @@ def obtener_detalle_aspirante_por_ciclos(
                 vl."IdCliente",
                 vl."Salario",
                 vl."IdTipoContrato",
+                vl."FechaVencimientoContrato",
                 vl."FechaCreacion",
                 vl."FechaActualizacion",
                 vl."UsuarioActualizacion",

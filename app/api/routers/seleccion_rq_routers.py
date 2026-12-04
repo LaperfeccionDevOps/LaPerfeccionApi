@@ -733,6 +733,139 @@ def _validar_rq(db: Session, id_rq_operaciones: int):
 
 
 
+def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
+                                               id_ciclo: int, id_empresa: int) -> None:
+    """Actualiza presentacion de PDFs iniciales sin reconstruir su contenido.
+
+    Conserva el PDF fuente como adjunto interno. No confirma la transaccion.
+    Solo se invoca al asignar por primera vez la empresa de un ciclo NUEVO.
+    """
+    from pathlib import Path
+    from pypdf import PdfReader, PdfWriter, Transformation
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.utils import ImageReader
+
+    params = {"persona": id_registro, "ciclo": id_ciclo, "empresa": id_empresa}
+    permitido = db.execute(text('''
+        SELECT 1 FROM public."VinculacionLaboral" v
+        WHERE v."IdVinculacionLaboral" = :ciclo
+          AND v."IdRegistroPersonal" = :persona
+          AND v."IdEmpresaContratante" = :empresa
+          AND v."NumeroCiclo" = 1 AND v."TipoVinculacion" = 'NUEVO'
+          AND v."EstadoVinculacion" = 'EN_PROCESO'
+          AND NOT EXISTS (SELECT 1 FROM public."VinculacionLaboral" x
+              WHERE x."IdRegistroPersonal" = :persona
+                AND x."IdVinculacionLaboral" <> :ciclo)
+          AND NOT EXISTS (SELECT 1 FROM public."ContratacionBasica"
+              WHERE "IdRegistroPersonal" = :persona)
+          AND NOT EXISTS (SELECT 1 FROM public."RetiroLaboral"
+              WHERE "IdRegistroPersonal" = :persona)
+          AND NOT EXISTS (SELECT 1 FROM public."RegistroPersonal"
+              WHERE "IdRegistroPersonal" = :persona AND "FechaIngresoHistorica" IS NOT NULL)
+    '''), params).first()
+    if not permitido:
+        return
+    docs = db.execute(text('''
+        SELECT d."IdDocumento", d."IdTipoDocumentacion", d."DocumentoCargado"
+        FROM public."RelacionTipoDocumentacion" r
+        JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
+        WHERE r."IdRegistroPersonal" = :persona AND r."IdVinculacionLaboral" = :ciclo
+          AND d."IdTipoDocumentacion" IN (67,68,73)
+        ORDER BY d."IdDocumento" FOR UPDATE OF d
+    '''), params).mappings().all()
+    if not docs:
+        return
+    tipos = [d["IdTipoDocumentacion"] for d in docs]
+    if len(tipos) != len(set(tipos)):
+        raise HTTPException(409, "Documentos de Seleccion duplicados en el primer ciclo.")
+    logo = db.execute(text('''
+        SELECT "Logo" FROM public."EmpresaContratante"
+        WHERE "IdEmpresaContratante" = :empresa AND "Activo" = TRUE
+    '''), params).scalar()
+    if not logo:
+        raise HTTPException(409, "La empresa contratante no tiene logotipo configurado.")
+    try:
+        imagen = ImageReader(str(Path(__file__).resolve().parents[2] / logo))
+        iw, ih = imagen.getSize()
+        for doc in docs:
+            id_doc = doc["IdDocumento"]
+            cantidad = db.execute(text('''
+                SELECT COUNT(*) FROM public."RelacionTipoDocumentacion"
+                WHERE "IdDocumento" = :documento
+            '''), {"documento": id_doc}).scalar_one()
+            if cantidad != 1:
+                raise HTTPException(409, "Documento compartido por varias relaciones; no se modifico.")
+            original = bytes(doc["DocumentoCargado"] or b"")
+            lector = PdfReader(BytesIO(original), strict=True)
+            if lector.is_encrypted or not lector.pages:
+                raise ValueError("PDF cifrado o vacio")
+            if any(f.get("/FT") == "/Sig" for f in (lector.get_fields() or {}).values()):
+                raise ValueError("PDF con firma digital; requiere tratamiento especial")
+            if lector.attachments:
+                raise ValueError("PDF con adjuntos previos; requiere revision")
+            escritor = PdfWriter()
+            for pagina in lector.pages:
+                anotaciones = pagina.get("/Annots")
+                if anotaciones:
+                    for referencia in anotaciones.get_object():
+                        anotacion = referencia.get_object()
+                        subtipo = str(anotacion.get("/Subtype", ""))
+                        if subtipo != "/Link":
+                            raise ValueError(
+                                f"PDF con anotacion no admitida: {subtipo}"
+                            )
+                if pagina.rotation:
+                    pagina.transfer_rotation_to_content()
+                caja = pagina.cropbox
+                ancho, alto = float(caja.width), float(caja.height)
+                if ancho <= 0 or alto <= 100:
+                    raise ValueError("Dimensiones de PDF invalidas")
+                # Ajuste visual: logo mayor y aprovechamiento del espacio superior.
+                # Se conserva toda la pagina original y su copia adjunta.
+                franja = 66.0
+                escala = (alto - franja) / alto
+                # El tratamiento tiene un encabezado original amplio. Subir
+                # el contenido solo dentro de la franja reservada, sin recortarlo.
+                if int(doc["IdTipoDocumentacion"]) == 73:
+                    franja = 20.0
+                    escala = (alto - franja) / alto
+                    # El logo se ubica en el espacio blanco original; validar en QA.
+
+                destino = escritor.add_blank_page(width=ancho, height=alto)
+                transformacion = (Transformation()
+                    .translate(-float(caja.left), -float(caja.bottom))
+                    .scale(escala)
+                    .translate((ancho - ancho * escala) / 2, 0))
+                destino.merge_transformed_page(pagina, transformacion)
+                capa = BytesIO()
+                lienzo = canvas.Canvas(capa, pagesize=(ancho, alto))
+                factor = min(205.0 / iw, 52.0 / ih, (ancho - 48.0) / iw)
+                lienzo.drawImage(imagen, 24, alto - 8 - ih * factor,
+                                 width=iw * factor, height=ih * factor, mask="auto")
+                lienzo.save()
+                capa.seek(0)
+                destino.merge_page(PdfReader(capa).pages[0])
+            escritor.add_attachment("original_sin_modificar.pdf", original)
+            salida = BytesIO()
+            escritor.write(salida)
+            actualizado = salida.getvalue()
+            verificacion = PdfReader(BytesIO(actualizado))
+            if len(verificacion.pages) != len(lector.pages):
+                raise ValueError("Cambio inesperado de paginas")
+            if verificacion.attachments["original_sin_modificar.pdf"][0] != original:
+                raise ValueError("No se conservo el original")
+            db.execute(text('''
+                UPDATE public."Documentos" SET "DocumentoCargado" = :pdf
+                WHERE "IdDocumento" = :documento
+            '''), {"pdf": actualizado, "documento": id_doc})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(409, "No fue posible actualizar los PDF de Seleccion de forma segura. Se revirtio la asignacion.") from exc
+
+
 def _asegurar_vinculacion_inicial_rq(
     db: Session,
     id_registro_personal: int,
@@ -829,6 +962,7 @@ def _asegurar_vinculacion_inicial_rq(
                         "id_vinculacion": id_vinculacion,
                     },
                 )
+                _actualizar_logos_documentos_primer_ciclo(db, id_registro_personal, id_vinculacion, id_empresa)
                 accion = "EMPRESA_ASIGNADA_A_CICLO_ABIERTO"
             else:
                 accion = "CICLO_ABIERTO_EXISTENTE"
@@ -902,6 +1036,45 @@ def _asegurar_vinculacion_inicial_rq(
             "id_empresa": id_empresa,
         },
     ).scalar_one()
+
+    # Primer ingreso: conservar la gestion de Seleccion previa a la RQ.
+    # Solo se ejecuta al crear el ciclo 1 NUEVO, tras descartar antecedentes.
+    # No modifica contenido, fechas ni registros de otros ciclos.
+    parametros_ciclo = {
+        "id_registro": id_registro_personal,
+        "id_vinculacion": int(nuevo_ciclo),
+    }
+    db.execute(
+        text("""
+            UPDATE public."EntrevistaCandidato"
+            SET "IdVinculacionLaboral" = :id_vinculacion
+            WHERE "IdRegistroPersonal" = :id_registro
+              AND "IdVinculacionLaboral" IS NULL;
+        """),
+        parametros_ciclo,
+    )
+    db.execute(
+        text("""
+            UPDATE public."ExperienciaLaboral"
+            SET "IdVinculacionLaboral" = :id_vinculacion
+            WHERE "IdRegistroPersonal" = :id_registro
+              AND "IdVinculacionLaboral" IS NULL;
+        """),
+        parametros_ciclo,
+    )
+    db.execute(
+        text("""
+            UPDATE public."RelacionTipoDocumentacion" r
+            SET "IdVinculacionLaboral" = :id_vinculacion
+            FROM public."Documentos" d
+            WHERE d."IdDocumento" = r."IdDocumento"
+              AND r."IdRegistroPersonal" = :id_registro
+              AND r."IdVinculacionLaboral" IS NULL
+              AND d."IdTipoDocumentacion" IN (67, 68, 73);
+        """),
+        parametros_ciclo,
+    )
+    _actualizar_logos_documentos_primer_ciclo(db, id_registro_personal, int(nuevo_ciclo), id_empresa)
     return {
         "accion": "CICLO_CREADO_DESDE_RQ",
         "IdVinculacionLaboral": int(nuevo_ciclo),
