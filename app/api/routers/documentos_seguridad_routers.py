@@ -85,6 +85,168 @@ def _validar_vinculacion_trabajador(
         )
 
 
+def _tiene_vinculaciones_previas(db: Session, id_registro_personal: int) -> bool:
+    """Detecta ciclos previos antes de modificar un PDF legacy ambiguo."""
+    return db.execute(
+        text(
+            'SELECT 1 FROM public."VinculacionLaboral" '
+            'WHERE "IdRegistroPersonal" = :id_registro_personal LIMIT 1'
+        ),
+        {"id_registro_personal": id_registro_personal},
+    ).first() is not None
+
+
+def guardar_documentos_seguridad_sin_commit(
+    payload: RegistrarDocumentosSeguridadSchema,
+    db: Session,
+) -> list:
+    """Guarda documentos en la transacción del llamador.
+
+    No ejecuta commit ni rollback. El llamador debe confirmar o revertir
+    toda la operación. Conserva las validaciones del endpoint de carga.
+    """
+    id_registro_personal = payload.idRegistroPersonal
+    id_vinculacion_laboral = payload.idVinculacionLaboral
+
+    if id_vinculacion_laboral is not None:
+        _validar_vinculacion_trabajador(
+            db=db,
+            id_registro_personal=id_registro_personal,
+            id_vinculacion_laboral=id_vinculacion_laboral,
+        )
+
+    if any(doc.IdTipoDocumentacion in {67, 68, 73} for doc in payload.documentos_seguridad):
+        db.execute(text('SELECT "IdRegistroPersonal" FROM public."RegistroPersonal" WHERE "IdRegistroPersonal" = :id FOR UPDATE'), {"id": id_registro_personal})
+
+    resultado = []
+
+    for doc in payload.documentos_seguridad:
+        doc_data = doc.dict()
+
+        query_relacion = (
+            db.query(RelacionTipoDocumentacionORM)
+            .join(
+                DocumentacionORM,
+                RelacionTipoDocumentacionORM.IdDocumento
+                == DocumentacionORM.IdDocumento,
+            )
+            .filter(
+                RelacionTipoDocumentacionORM.IdRegistroPersonal
+                == id_registro_personal,
+                DocumentacionORM.IdTipoDocumentacion
+                == doc_data["IdTipoDocumentacion"],
+            )
+        )
+
+        # No reutilizar documentos de otro ciclo cuando el ID es opcional.
+        if id_vinculacion_laboral is not None:
+            query_relacion = query_relacion.filter(
+                RelacionTipoDocumentacionORM.IdVinculacionLaboral
+                == id_vinculacion_laboral
+            )
+        else:
+            query_relacion = query_relacion.filter(
+                RelacionTipoDocumentacionORM.IdVinculacionLaboral.is_(None)
+            )
+
+        if doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
+            relaciones = query_relacion.limit(2).all()
+            if len(relaciones) > 1:
+                raise HTTPException(status_code=409, detail="Existen documentos duplicados para el tipo y ciclo indicado; revise las relaciones antes de actualizar.")
+            existe_relacion = relaciones[0] if relaciones else None
+        else:
+            existe_relacion = query_relacion.first()
+
+        # Un PDF legacy sin ciclo podría ser histórico. Si la persona tiene
+        # vinculaciones anteriores, no reemplazarlo sin identificar el ciclo.
+        if (
+            id_vinculacion_laboral is None
+            and doc_data["IdTipoDocumentacion"] in {67, 68, 73}
+            and existe_relacion is not None
+            and _tiene_vinculaciones_previas(db, id_registro_personal)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Existe un documento de Selección sin ciclo identificado "
+                    "y el trabajador tiene vinculaciones anteriores. "
+                    "No se sobrescribió el archivo histórico; revise el ciclo."
+                ),
+            )
+
+        base64_str = doc_data.get("DocumentoCargado")
+        if doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
+            try:
+                limpio = limpiar_base64(base64_str or "")
+                contenido = base64.b64decode(re.sub(r"\s+", "", limpio), validate=True)
+                if not contenido.startswith(b"%PDF-"):
+                    raise ValueError("PDF inválido")
+            except (ValueError, TypeError) as error:
+                raise HTTPException(status_code=422, detail="El documento de Selección debe contener un PDF válido.") from error
+
+
+        if doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
+            doc_data["DocumentoCargado"] = contenido
+        elif base64_str:
+            try:
+                base64_str = limpiar_base64(base64_str)
+
+                doc_data["DocumentoCargado"] = base64.b64decode(
+                    base64_str
+                )
+
+            except Exception as error:
+                print(
+                    "Error al procesar DocumentoCargado: "
+                    f"{error}"
+                )
+                doc_data["DocumentoCargado"] = None
+
+        if existe_relacion:
+            documento_existente = (
+                db.query(DocumentacionORM)
+                .filter(
+                    DocumentacionORM.IdDocumento
+                    == existe_relacion.IdDocumento
+                )
+                .first()
+            )
+
+            if documento_existente:
+                documento_existente.DocumentoCargado = (
+                    doc_data["DocumentoCargado"]
+                )
+                documento_existente.Formato = doc_data["Formato"]
+                documento_existente.Nombre = doc_data["Nombre"]
+
+                resultado.append(documento_existente)
+
+            continue
+
+        nuevo_doc = DocumentacionORM(
+            IdTipoDocumentacion=doc_data["IdTipoDocumentacion"],
+            DocumentoCargado=doc_data["DocumentoCargado"],
+            Formato=doc_data["Formato"],
+            Nombre=doc_data["Nombre"],
+        )
+
+        db.add(nuevo_doc)
+        db.flush()
+
+        relacion = RelacionTipoDocumentacionORM(
+            IdRegistroPersonal=id_registro_personal,
+            IdDocumento=nuevo_doc.IdDocumento,
+            IdVinculacionLaboral=id_vinculacion_laboral,
+        )
+
+        db.add(relacion)
+        db.flush()
+        resultado.append(nuevo_doc)
+
+    db.flush()
+    return resultado
+
+
 @router.post(
     "/upload",
     status_code=status.HTTP_201_CREATED,
@@ -100,108 +262,16 @@ async def subir_documento_seguridad(
     - Si llega idVinculacionLaboral:
       trabaja exclusivamente sobre ese ciclo laboral.
     - Si no llega:
-      conserva el comportamiento legado por IdRegistroPersonal.
+      busca por IdRegistroPersonal únicamente documentos sin vinculación.
+      No sobrescribe PDFs legados ambiguos si existen ciclos previos.
 
-    Esto evita modificar documentos históricos durante un reintegro.
+    Esto protege los documentos de otros ciclos laborales.
     """
 
     try:
         id_registro_personal = payload.idRegistroPersonal
         id_vinculacion_laboral = payload.idVinculacionLaboral
-
-        if id_vinculacion_laboral is not None:
-            _validar_vinculacion_trabajador(
-                db=db,
-                id_registro_personal=id_registro_personal,
-                id_vinculacion_laboral=id_vinculacion_laboral,
-            )
-
-        resultado = []
-
-        for doc in payload.documentos_seguridad:
-            doc_data = doc.dict()
-
-            query_relacion = (
-                db.query(RelacionTipoDocumentacionORM)
-                .join(
-                    DocumentacionORM,
-                    RelacionTipoDocumentacionORM.IdDocumento
-                    == DocumentacionORM.IdDocumento,
-                )
-                .filter(
-                    RelacionTipoDocumentacionORM.IdRegistroPersonal
-                    == id_registro_personal,
-                    DocumentacionORM.IdTipoDocumentacion
-                    == doc_data["IdTipoDocumentacion"],
-                )
-            )
-
-            # Para reintegro/ciclo laboral:
-            # jamás buscar ni actualizar un documento de otro ciclo.
-            if id_vinculacion_laboral is not None:
-                query_relacion = query_relacion.filter(
-                    RelacionTipoDocumentacionORM.IdVinculacionLaboral
-                    == id_vinculacion_laboral
-                )
-
-            existe_relacion = query_relacion.first()
-
-            base64_str = doc_data.get("DocumentoCargado")
-
-            if base64_str:
-                try:
-                    base64_str = limpiar_base64(base64_str)
-
-                    doc_data["DocumentoCargado"] = base64.b64decode(
-                        base64_str
-                    )
-
-                except Exception as error:
-                    print(
-                        "Error al procesar DocumentoCargado: "
-                        f"{error}"
-                    )
-                    doc_data["DocumentoCargado"] = None
-
-            if existe_relacion:
-                documento_existente = (
-                    db.query(DocumentacionORM)
-                    .filter(
-                        DocumentacionORM.IdDocumento
-                        == existe_relacion.IdDocumento
-                    )
-                    .first()
-                )
-
-                if documento_existente:
-                    documento_existente.DocumentoCargado = (
-                        doc_data["DocumentoCargado"]
-                    )
-                    documento_existente.Formato = doc_data["Formato"]
-                    documento_existente.Nombre = doc_data["Nombre"]
-
-                    resultado.append(documento_existente)
-
-                continue
-
-            nuevo_doc = DocumentacionORM(
-                IdTipoDocumentacion=doc_data["IdTipoDocumentacion"],
-                DocumentoCargado=doc_data["DocumentoCargado"],
-                Formato=doc_data["Formato"],
-                Nombre=doc_data["Nombre"],
-            )
-
-            db.add(nuevo_doc)
-            db.flush()
-
-            relacion = RelacionTipoDocumentacionORM(
-                IdRegistroPersonal=id_registro_personal,
-                IdDocumento=nuevo_doc.IdDocumento,
-                IdVinculacionLaboral=id_vinculacion_laboral,
-            )
-
-            db.add(relacion)
-            resultado.append(nuevo_doc)
+        resultado = guardar_documentos_seguridad_sin_commit(payload, db)
 
         db.commit()
 
@@ -307,7 +377,8 @@ def eliminar_documento_seguridad_por_tipo(
     elimina únicamente el documento perteneciente a ese ciclo.
 
     Si no recibe id_vinculacion_laboral:
-    conserva el comportamiento legado.
+    solo puede eliminar documentos sin vinculación identificada.
+    Un documento legacy ambiguo se bloquea si hay ciclos previos.
     """
 
     try:
@@ -333,15 +404,33 @@ def eliminar_documento_seguridad_por_tipo(
             )
         )
 
-        # Cuando estamos dentro de un reintegro,
-        # nunca tocar documentos históricos.
+        # Evitar eliminar documentos explícitamente ligados a otro ciclo.
         if id_vinculacion_laboral is not None:
             query_relacion = query_relacion.filter(
                 RelacionTipoDocumentacionORM.IdVinculacionLaboral
                 == id_vinculacion_laboral
             )
+        else:
+            query_relacion = query_relacion.filter(
+                RelacionTipoDocumentacionORM.IdVinculacionLaboral.is_(None)
+            )
 
         relacion = query_relacion.first()
+
+        if (
+            id_vinculacion_laboral is None
+            and id_tipo_documentacion in {67, 68, 73}
+            and relacion is not None
+            and _tiene_vinculaciones_previas(db, id_registro_personal)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "No se eliminó el documento sin ciclo identificado porque "
+                    "el trabajador tiene vinculaciones anteriores. "
+                    "Revise su ciclo antes de eliminarlo."
+                ),
+            )
 
         if not relacion:
             raise HTTPException(

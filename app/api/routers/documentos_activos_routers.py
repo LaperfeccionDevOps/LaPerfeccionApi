@@ -119,6 +119,12 @@ def listar_documentos_activos(
                     ELSE 9999
                 END ASC,
 
+                -- INC-01: fecha ISO en el nombre del consolidado, no fecha de carga.
+                CASE WHEN td."IdTipoDocumentacion" = 77
+                     THEN substring(d."Nombre" from '^Incapacidad_[0-9]+_([0-9]{4}-[0-9]{2}-[0-9]{2})_al_')
+                END DESC NULLS LAST,
+                CASE WHEN td."IdTipoDocumentacion" = 77
+                     THEN d."FechaCreacion" END DESC NULLS LAST,
                 CASE WHEN td."IdTipoDocumentacion" IN (36, 64)
                      THEN d."FechaCreacion" END DESC NULLS LAST,
                 d."IdDocumento" DESC
