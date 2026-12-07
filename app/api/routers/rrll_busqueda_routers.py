@@ -87,6 +87,7 @@ class RetiroLaboralCreate(BaseModel):
 
 class RetiroLaboralCreateOut(BaseModel):
     IdRetiroLaboral: int
+    IdVinculacionLaboral: int
     IdRegistroPersonal: int
     IdCliente: int
     IdMotivoRetiro: int
@@ -768,9 +769,31 @@ def crear_retiro_laboral(
     if estado_caso in ("CERRADO", "ENVIADO_NOMINA"):
         activo_inicial = False
 
+    vinculaciones = db.execute(text("""
+        SELECT vl."IdVinculacionLaboral", vl."FechaIngreso",
+               vl."IdEmpresaContratante", ec."Codigo" AS "CodigoEmpresa"
+        FROM public."VinculacionLaboral" vl
+        LEFT JOIN public."EmpresaContratante" ec
+          ON ec."IdEmpresaContratante" = vl."IdEmpresaContratante"
+        WHERE vl."IdRegistroPersonal" = :id_registro_personal
+          AND UPPER(TRIM(COALESCE(vl."EstadoVinculacion", ''))) = 'ACTIVO'
+        ORDER BY vl."IdVinculacionLaboral"
+        LIMIT 2
+        FOR UPDATE OF vl;
+    """), {"id_registro_personal": payload.IdRegistroPersonal}).mappings().all()
+
+    if len(vinculaciones) != 1:
+        raise HTTPException(status_code=409, detail="El trabajador debe tener una única vinculación laboral activa para crear el retiro.")
+    vinculacion = vinculaciones[0]
+    if not vinculacion["CodigoEmpresa"] or not vinculacion["FechaIngreso"]:
+        raise HTTPException(status_code=409, detail="La vinculación activa no tiene empresa contratante o fecha de ingreso válida.")
+    if payload.FechaRetiro and payload.FechaRetiro < vinculacion["FechaIngreso"]:
+        raise HTTPException(status_code=409, detail="La fecha de retiro es anterior al ingreso del ciclo laboral activo.")
+
     q_insert = text("""
         INSERT INTO public."RetiroLaboral" (
             "IdRegistroPersonal",
+            "IdVinculacionLaboral",
             "IdCliente",
             "IdMotivoRetiro",
             "EstadoCasoRRLL",
@@ -784,6 +807,7 @@ def crear_retiro_laboral(
         )
         VALUES (
             :id_registro_personal,
+            :id_vinculacion_laboral,
             :id_cliente,
             :id_motivo_retiro,
             :estado_caso_rrll,
@@ -798,6 +822,7 @@ def crear_retiro_laboral(
         RETURNING
             "IdRetiroLaboral",
             "IdRegistroPersonal",
+            "IdVinculacionLaboral",
             "IdCliente",
             "IdMotivoRetiro",
             "EstadoCasoRRLL",
@@ -810,6 +835,7 @@ def crear_retiro_laboral(
     try:
         row = db.execute(q_insert, {
             "id_registro_personal": payload.IdRegistroPersonal,
+            "id_vinculacion_laboral": vinculacion["IdVinculacionLaboral"],
             "id_cliente": payload.IdCliente,
             "id_motivo_retiro": payload.IdMotivoRetiro,
             "estado_caso_rrll": estado_caso,
