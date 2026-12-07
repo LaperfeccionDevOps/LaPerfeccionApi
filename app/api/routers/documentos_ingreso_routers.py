@@ -204,6 +204,8 @@ def _consultar_documentos_ingreso(
     id_vinculacion_laboral: int | None = None,
     filtrar_vinculacion: bool = False,
     incluir_legacy: bool = False,
+    incluir_contenido: bool = True,
+    id_documento: int | None = None,
 ):
     """
     Consulta base reutilizable.
@@ -234,6 +236,18 @@ def _consultar_documentos_ingreso(
                 AND r."IdVinculacionLaboral" = :id_vinculacion_laboral
             """
 
+    # En modo liviano conservar la distinción entre NULL y archivo existente
+    # sin recuperar los bytes del documento desde PostgreSQL.
+    contenido_sql = (
+        'd."DocumentoCargado"'
+        if incluir_contenido
+        else "CASE WHEN d.\"DocumentoCargado\" IS NULL THEN NULL ELSE decode('', 'hex') END"
+    )
+    filtro_documento = (
+        'WHERE resultado."IdDocumento" = :id_documento'
+        if id_documento is not None else ""
+    )
+
     sql = f"""
         SELECT
             resultado."IdTipoDocumentacion",
@@ -261,7 +275,7 @@ def _consultar_documentos_ingreso(
                 )
                     T."IdTipoDocumentacion",
                     d."IdDocumento",
-                    d."DocumentoCargado",
+                    {contenido_sql} AS "DocumentoCargado",
                     d."Nombre",
                     d."Formato",
                     T."Descripcion"
@@ -300,7 +314,7 @@ def _consultar_documentos_ingreso(
             SELECT
                 T."IdTipoDocumentacion",
                 d."IdDocumento",
-                d."DocumentoCargado",
+                {contenido_sql} AS "DocumentoCargado",
                 d."Nombre",
                 d."Formato",
                 T."Descripcion"
@@ -316,6 +330,7 @@ def _consultar_documentos_ingreso(
                 AND T."IdTipoDocumentacion" IN (36, 64)
                 AND {_categoria_documental_sql()}
         ) AS resultado
+        {filtro_documento}
         ORDER BY
             resultado."IdTipoDocumentacion" ASC,
             resultado."IdDocumento" ASC
@@ -323,6 +338,7 @@ def _consultar_documentos_ingreso(
 
     parametros = {
         "id": id_registro_personal,
+        "id_documento": id_documento,
         "id_categoria": id_categoria,
         "preferir_vinculacion": bool(
             filtrar_vinculacion and incluir_legacy
@@ -675,6 +691,8 @@ def obtener_documento_ingreso(
     id_registro_personal: int,
     id_categoria: int,
     db: Session = Depends(get_db),
+    incluir_contenido: bool = True,
+    id_documento: int | None = None,
 ):
     """
     ENDPOINT LEGADO.
@@ -682,6 +700,9 @@ def obtener_documento_ingreso(
     Se conserva sin cambiar su contrato ni su comportamiento para no afectar
     Aspirante, Selección, Carpeta Digital u otros módulos que todavía consuman
     documentos por IdRegistroPersonal.
+
+    incluir_contenido=False devuelve metadatos con DocumentoBase64 vacío.
+    id_documento permite recuperar un único documento del listado vigente.
 
     Los flujos nuevos de reintegro deben usar los endpoints por vinculación.
     """
@@ -691,6 +712,8 @@ def obtener_documento_ingreso(
         id_registro_personal=id_registro_personal,
         id_categoria=id_categoria,
         filtrar_vinculacion=False,
+        incluir_contenido=incluir_contenido,
+        id_documento=id_documento,
     )
 
     return _convertir_rows_a_documentos(rows)

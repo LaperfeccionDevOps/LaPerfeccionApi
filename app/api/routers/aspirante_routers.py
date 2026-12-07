@@ -248,6 +248,7 @@ def listar_aspirantes(
     limit: int | None = Query(None, ge=1, le=500),
     offset: int = Query(0, ge=0),
     paginado_seleccion: bool = Query(False),
+    listado_contratacion: bool = Query(False),
     current=Depends(require_listado_aspirantes_seleccion),
 ):
     try:
@@ -380,6 +381,19 @@ def listar_aspirantes(
         if paginado_seleccion:
             limit = limit if limit is not None else 10
             sql += """ AND upper(trim(COALESCE(esp."Nombre", ''))) <> 'CONTRATADO'"""
+
+        # Contratación: misma población que la vista, incluidos históricos.
+        # No altera el listado general ni la paginación de Selección.
+        if listado_contratacion and not paginado_seleccion:
+            sql += """ AND (
+                trim(COALESCE(esp."Nombre", '')) = 'Avanza a Contratación'
+                OR rp."IdEstadoProceso" = 25
+                OR rp."FechaIngresoHistorica" IS NOT NULL
+                OR EXISTS (SELECT 1 FROM "ContratacionBasica" cb_h
+                           WHERE cb_h."IdRegistroPersonal" = rp."IdRegistroPersonal")
+                OR EXISTS (SELECT 1 FROM "RetiroLaboral" rl_h
+                           WHERE rl_h."IdRegistroPersonal" = rp."IdRegistroPersonal")
+            )"""
 
         if fecha_desde:
             sql += ' AND rp."FechaCreacion" >= :fecha_desde'
