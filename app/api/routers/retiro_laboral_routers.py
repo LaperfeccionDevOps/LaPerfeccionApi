@@ -774,8 +774,7 @@ def listar_bandeja_retiros_rrll(db: Session = Depends(get_db)):
                          'PENDIENTE_OPERACIONES'
                         THEN 'ABIERTOS_OPERACIONES'
                     WHEN UPPER(TRIM(COALESCE(rl."EstadoCasoRRLL", ''))) IN
-                         ('ABIERTO', 'DEVUELTO_NOMINA')
-                         AND rl."FechaEnvioOperaciones" IS NOT NULL
+                         ('ABIERTO', 'DEVUELTO_NOMINA', 'ENVIADO_NOMINA', 'CERRADO')
                         THEN 'CERRADOS_OPERACIONES'
                     ELSE NULL
                 END AS "GrupoBandeja"
@@ -815,8 +814,7 @@ def listar_bandeja_retiros_rrll(db: Session = Depends(get_db)):
                 )
                 OR (
                     UPPER(TRIM(COALESCE(rl."EstadoCasoRRLL", ''))) IN
-                        ('ABIERTO', 'DEVUELTO_NOMINA')
-                    AND rl."FechaEnvioOperaciones" IS NOT NULL
+                        ('ABIERTO', 'DEVUELTO_NOMINA', 'ENVIADO_NOMINA', 'CERRADO')
                 )
             )
             ORDER BY
