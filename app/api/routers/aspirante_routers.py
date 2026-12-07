@@ -247,6 +247,7 @@ def listar_aspirantes(
     search: str | None = Query(None),
     limit: int | None = Query(None, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    paginado_seleccion: bool = Query(False),
     current=Depends(require_listado_aspirantes_seleccion),
 ):
     try:
@@ -375,6 +376,11 @@ def listar_aspirantes(
 
         params = {}
 
+        # Modo optativo: conserva la respuesta tradicional para otros módulos.
+        if paginado_seleccion:
+            limit = limit if limit is not None else 10
+            sql += """ AND upper(trim(COALESCE(esp."Nombre", ''))) <> 'CONTRATADO'"""
+
         if fecha_desde:
             sql += ' AND rp."FechaCreacion" >= :fecha_desde'
             params["fecha_desde"] = fecha_desde
@@ -387,7 +393,21 @@ def listar_aspirantes(
             sql += ' AND rp."IdEstadoProceso" = :id_estado'
             params["id_estado"] = id_estado
 
-        if search:
+        if search and paginado_seleccion:
+            # Búsqueda literal por nombre completo o identificación, como en Selección.
+            termino = search.strip()
+            if termino:
+                sql += """
+                    AND (
+                        strpos(lower(concat_ws(' ', COALESCE(rp."Nombres", ''),
+                            COALESCE(rp."Apellidos", ''))), lower(:busqueda_seleccion)) > 0
+                        OR strpos(lower(COALESCE(rp."NumeroIdentificacion", '')),
+                            lower(:busqueda_seleccion)) > 0
+                    )
+                """
+                params["busqueda_seleccion"] = termino
+
+        if search and not paginado_seleccion:
             s = search.strip()
 
             terminos = [
@@ -423,7 +443,15 @@ def listar_aspirantes(
                     f"%{termino}%"
                 )
 
-# Mantener SELECT DISTINCT para evitar duplicados por relaciones JOIN.
+        # Contar las mismas filas DISTINCT del listado antes de paginar.
+        total = None
+        if paginado_seleccion:
+            total = db.execute(
+                text("SELECT COUNT(*) FROM (" + sql + ") AS listado_seleccion"),
+                params,
+            ).scalar_one()
+
+        # Mantener SELECT DISTINCT para evitar duplicados por relaciones JOIN.
         # Conservar el orden estable y la paginación opcional de producción.
         sql += ' ORDER BY rp."FechaCreacion" DESC, rp."IdRegistroPersonal" DESC'
         if limit is not None:
@@ -432,7 +460,10 @@ def listar_aspirantes(
             params["offset"] = offset
 
         rows = db.execute(text(sql), params).mappings().all()
-        return [dict(row) for row in rows]
+        items = [dict(row) for row in rows]
+        if paginado_seleccion:
+            return {"items": items, "total": int(total)}
+        return items
 
     except SQLAlchemyError as e:
         raise HTTPException(
