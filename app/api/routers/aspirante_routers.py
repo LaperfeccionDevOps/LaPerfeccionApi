@@ -249,6 +249,9 @@ def listar_aspirantes(
     offset: int = Query(0, ge=0),
     paginado_seleccion: bool = Query(False),
     listado_contratacion: bool = Query(False),
+    paginado_contratacion: bool = Query(False),
+    empresa_contratacion: str | None = Query(None),
+    estado_contratacion: str | None = Query(None),
     current=Depends(require_listado_aspirantes_seleccion),
 ):
     try:
@@ -384,7 +387,7 @@ def listar_aspirantes(
 
         # Contratación: misma población que la vista, incluidos históricos.
         # No altera el listado general ni la paginación de Selección.
-        if listado_contratacion and not paginado_seleccion:
+        if (listado_contratacion or paginado_contratacion) and not paginado_seleccion:
             sql += """ AND (
                 trim(COALESCE(esp."Nombre", '')) = 'Avanza a Contratación'
                 OR rp."IdEstadoProceso" = 25
@@ -394,6 +397,29 @@ def listar_aspirantes(
                 OR EXISTS (SELECT 1 FROM "RetiroLaboral" rl_h
                            WHERE rl_h."IdRegistroPersonal" = rp."IdRegistroPersonal")
             )"""
+
+        if paginado_contratacion and not paginado_seleccion:
+            limit = limit if limit is not None else 10
+            if estado_contratacion and estado_contratacion != 'todos':
+                sql += " AND trim(COALESCE(esp.\"Nombre\", '')) = :estado_contratacion"
+                params["estado_contratacion"] = estado_contratacion
+            if empresa_contratacion and empresa_contratacion != 'todas':
+                # Prioridad de empresa del listado; RQ activa como respaldo.
+                codigo = """COALESCE(NULLIF(upper(trim(EC."Codigo")), ''),
+                    CASE EC."IdEmpresaContratante" WHEN 1 THEN 'ALP' WHEN 2 THEN 'MI' END,
+                    (SELECT NULLIF(upper(trim(e."Codigo")), '') FROM "EmpresaContratante" e
+                     WHERE e."IdEmpresaContratante" = RQ_ACTUAL."IdEmpresaContratante"), '')"""
+                if empresa_contratacion == 'sin_asignar':
+                    sql += f" AND ({codigo}) = ''"
+                else:
+                    sql += f" AND ({codigo}) = :empresa_contratacion"
+                    params["empresa_contratacion"] = empresa_contratacion
+            if search:
+                sql += """ AND (strpos(lower(concat_ws(' ', COALESCE(rp."Nombres", ''),
+                    COALESCE(rp."Apellidos", ''))), lower(:busqueda_contratacion)) > 0
+                    OR strpos(lower(COALESCE(rp."NumeroIdentificacion", '')),
+                    lower(:busqueda_contratacion)) > 0)"""
+                params["busqueda_contratacion"] = search
 
         if fecha_desde:
             sql += ' AND rp."FechaCreacion" >= :fecha_desde'
@@ -421,7 +447,7 @@ def listar_aspirantes(
                 """
                 params["busqueda_seleccion"] = termino
 
-        if search and not paginado_seleccion:
+        if search and not paginado_seleccion and not paginado_contratacion:
             s = search.strip()
 
             terminos = [
@@ -459,7 +485,7 @@ def listar_aspirantes(
 
         # Contar las mismas filas DISTINCT del listado antes de paginar.
         total = None
-        if paginado_seleccion:
+        if paginado_seleccion or paginado_contratacion:
             total = db.execute(
                 text("SELECT COUNT(*) FROM (" + sql + ") AS listado_seleccion"),
                 params,
@@ -475,7 +501,7 @@ def listar_aspirantes(
 
         rows = db.execute(text(sql), params).mappings().all()
         items = [dict(row) for row in rows]
-        if paginado_seleccion:
+        if paginado_seleccion or paginado_contratacion:
             return {"items": items, "total": int(total)}
         return items
 
