@@ -728,6 +728,8 @@ def obtener_documento_ingreso_por_vinculacion(
     id_vinculacion_laboral: int,
     id_categoria: int,
     db: Session = Depends(get_db),
+    incluir_contenido: bool = True,
+    id_documento: int | None = None,
 ):
     """
     Documentos del CICLO LABORAL solicitado.
@@ -839,6 +841,8 @@ def obtener_documento_ingreso_por_vinculacion(
         id_vinculacion_laboral=id_vinculacion_laboral,
         filtrar_vinculacion=True,
         incluir_legacy=es_primer_ciclo_historico,
+        incluir_contenido=incluir_contenido,
+        id_documento=id_documento,
     )
 
     return _convertir_rows_a_documentos(rows)
