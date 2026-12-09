@@ -588,15 +588,22 @@ def _empresa_contratante_activa_para_reemplazo(db: Session, id_registro_personal
     return dict(filas[0])
 
 
-def _contrato_original_para_reemplazo(db: Session, id_registro_personal: int) -> int:
+def _contrato_original_para_reemplazo(db: Session, id_registro_personal: int) -> int | None:
     """Consulta el contrato del ciclo activo; evita mezclar contrataciones anteriores."""
     vl = db.execute(text("""
-        SELECT "FechaIngreso", "IdTipoContrato"
-        FROM public."VinculacionLaboral"
-        WHERE "IdRegistroPersonal" = :id
-          AND UPPER(TRIM(COALESCE("EstadoVinculacion", ''))) = 'ACTIVO'
-          AND "FechaIngreso" IS NOT NULL
-        ORDER BY "IdVinculacionLaboral" DESC LIMIT 2
+        SELECT vl."FechaIngreso", vl."IdTipoContrato",
+               (vl."NumeroCiclo" = 1
+                AND UPPER(TRIM(vl."TipoVinculacion")) = 'NUEVO'
+                AND rp."FechaIngresoHistorica" = vl."FechaIngreso"
+                AND (COALESCE(rp."UsuarioActualizacion", '') ILIKE '%migracion%'
+                     OR COALESCE(vl."UsuarioActualizacion", '') ILIKE '%migracion%'
+                     OR vl."UsuarioActualizacion" = 'REGULARIZACION_MULTIEMPRESA_QA_20261209')) AS "EsMigrado"
+        FROM public."VinculacionLaboral" vl
+        JOIN public."RegistroPersonal" rp ON rp."IdRegistroPersonal" = vl."IdRegistroPersonal"
+        WHERE vl."IdRegistroPersonal" = :id
+          AND UPPER(TRIM(COALESCE(vl."EstadoVinculacion", ''))) = 'ACTIVO'
+          AND vl."FechaIngreso" IS NOT NULL
+        ORDER BY vl."IdVinculacionLaboral" DESC LIMIT 2
     """), {"id": id_registro_personal}).mappings().all()
     if len(vl) != 1:
         raise HTTPException(status_code=409, detail="No existe una única vinculación activa para heredar el contrato.")
@@ -608,6 +615,10 @@ def _contrato_original_para_reemplazo(db: Session, id_registro_personal: int) ->
               AND "IdTipoContrato" IS NOT NULL
             ORDER BY "IdContratacionBasica" DESC LIMIT 2
         """), {"id": id_registro_personal, "fecha": vl[0]["FechaIngreso"]}).mappings().all()
+        # Un migrado puede carecer de contrato digital. No inventar un tipo
+        # contractual ni reutilizar contratos de otros ciclos.
+        if not registros and vl[0]["EsMigrado"]:
+            return None
         if len(registros) != 1:
             raise HTTPException(status_code=409, detail="No se encontró un contrato único del mismo ciclo laboral en ContratacionBasica.")
         contrato = registros[0]["IdTipoContrato"]
