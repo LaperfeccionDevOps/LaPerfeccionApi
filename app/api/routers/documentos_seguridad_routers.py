@@ -18,6 +18,7 @@ from domain.models.documento_seguridad import DocumentoSeguridad
 from domain.schemas.aspirante import RegistrarDocumentosSeguridadSchema
 from domain.schemas.documento_seguridad_schemas import DocumentoSeguridadOut
 from infrastructure.db.deps import get_db
+from infrastructure.security.role_guard import require_roles_ids
 
 
 router = APIRouter(
@@ -26,6 +27,40 @@ router = APIRouter(
 )
 
 UPLOAD_BASE = Path(os.getenv("UPLOAD_DIR", "uploads"))
+TIPO_PRUEBAS_CONOCIMIENTO = 21
+FORMATOS_PRUEBAS = {
+    ".pdf": "application/pdf", ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".tif": "image/tiff", ".tiff": "image/tiff", ".txt": "text/plain",
+    ".csv": "text/csv", ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+}
+require_pruebas = require_roles_ids(2)
+
+
+def _validar_prueba(doc_data):
+    nombre = doc_data["Nombre"]
+    ext = Path(nombre).suffix.lower()
+    if not nombre.strip() or ext not in FORMATOS_PRUEBAS:
+        raise HTTPException(status_code=422, detail="Formato de prueba de conocimiento no permitido.")
+    try:
+        contenido = base64.b64decode(re.sub(r"\s+", "", limpiar_base64(doc_data.get("DocumentoCargado") or "")), validate=True)
+        if not contenido or contenido.startswith(b"MZ"):
+            raise ValueError("Archivo vacío o ejecutable")
+        if ext == ".pdf" and not contenido.startswith(b"%PDF-"):
+            raise ValueError("PDF inválido")
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=422, detail="Contenido de prueba de conocimiento inválido.") from error
+    doc_data["DocumentoCargado"] = contenido
+    doc_data["Formato"] = FORMATOS_PRUEBAS[ext]
+
 
 
 def _safe_ext(filename: str) -> str:
@@ -115,7 +150,7 @@ def guardar_documentos_seguridad_sin_commit(
             id_vinculacion_laboral=id_vinculacion_laboral,
         )
 
-    if any(doc.IdTipoDocumentacion in {67, 68, 73} for doc in payload.documentos_seguridad):
+    if any(doc.IdTipoDocumentacion in {21, 67, 68, 73} for doc in payload.documentos_seguridad):
         db.execute(text('SELECT "IdRegistroPersonal" FROM public."RegistroPersonal" WHERE "IdRegistroPersonal" = :id FOR UPDATE'), {"id": id_registro_personal})
 
     resultado = []
@@ -149,7 +184,9 @@ def guardar_documentos_seguridad_sin_commit(
                 RelacionTipoDocumentacionORM.IdVinculacionLaboral.is_(None)
             )
 
-        if doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
+        if doc_data["IdTipoDocumentacion"] == TIPO_PRUEBAS_CONOCIMIENTO:
+            existe_relacion = None
+        elif doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
             relaciones = query_relacion.limit(2).all()
             if len(relaciones) > 1:
                 raise HTTPException(status_code=409, detail="Existen documentos duplicados para el tipo y ciclo indicado; revise las relaciones antes de actualizar.")
@@ -185,7 +222,19 @@ def guardar_documentos_seguridad_sin_commit(
                 raise HTTPException(status_code=422, detail="El documento de Selección debe contener un PDF válido.") from error
 
 
-        if doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
+        if doc_data["IdTipoDocumentacion"] == TIPO_PRUEBAS_CONOCIMIENTO:
+            _validar_prueba(doc_data)
+            # Reintentos idénticos no crean duplicados en el mismo ciclo.
+            repetido = query_relacion.filter(
+                DocumentacionORM.Nombre == doc_data["Nombre"],
+                DocumentacionORM.DocumentoCargado == doc_data["DocumentoCargado"],
+            ).first()
+            if repetido is not None:
+                resultado.append(db.query(DocumentacionORM).filter(
+                    DocumentacionORM.IdDocumento == repetido.IdDocumento
+                ).one())
+                continue
+        elif doc_data["IdTipoDocumentacion"] in {67, 68, 73}:
             doc_data["DocumentoCargado"] = contenido
         elif base64_str:
             try:
@@ -286,6 +335,13 @@ async def subir_documento_seguridad(
                 documento.Nombre
                 for documento in resultado
             ],
+            **({"documentos": [
+                {"IdDocumento": documento.IdDocumento, "Nombre": documento.Nombre,
+                 "IdTipoDocumentacion": documento.IdTipoDocumentacion}
+                for documento in resultado
+                if documento.IdTipoDocumentacion == TIPO_PRUEBAS_CONOCIMIENTO
+            ]} if any(doc.IdTipoDocumentacion == TIPO_PRUEBAS_CONOCIMIENTO
+                      for doc in payload.documentos_seguridad) else {}),
         }
 
     except HTTPException:
@@ -415,6 +471,9 @@ def eliminar_documento_seguridad_por_tipo(
                 RelacionTipoDocumentacionORM.IdVinculacionLaboral.is_(None)
             )
 
+        if id_tipo_documentacion == TIPO_PRUEBAS_CONOCIMIENTO:
+            raise HTTPException(status_code=409, detail="Seleccione el IdDocumento de la prueba que desea eliminar.")
+
         relacion = query_relacion.first()
 
         if (
@@ -483,3 +542,49 @@ def eliminar_documento_seguridad_por_tipo(
                 f"{error}"
             ),
         ) from error
+
+@router.delete("/registro/{id_registro_personal}/pruebas/{id_documento}")
+def eliminar_prueba_conocimiento(
+    id_registro_personal: int,
+    id_documento: int,
+    id_vinculacion_laboral: int | None = None,
+    db: Session = Depends(get_db),
+    current=Depends(require_pruebas),
+):
+    """Elimina únicamente la prueba indicada, sin afectar otras relaciones."""
+    try:
+        if id_vinculacion_laboral is not None:
+            _validar_vinculacion_trabajador(db, id_registro_personal, id_vinculacion_laboral)
+            estado = db.execute(text('''SELECT "EstadoVinculacion" FROM public."VinculacionLaboral"
+                WHERE "IdVinculacionLaboral" = :id'''), {"id": id_vinculacion_laboral}).scalar()
+            if str(estado or "").upper().strip() not in {"EN_PROCESO", "ACTIVO"}:
+                raise HTTPException(status_code=409, detail="El ciclo histórico es de solo consulta.")
+        elif _tiene_vinculaciones_previas(db, id_registro_personal):
+            raise HTTPException(status_code=409, detail="Debe identificar el ciclo laboral antes de eliminar.")
+
+        documento = db.query(DocumentacionORM).filter(
+            DocumentacionORM.IdDocumento == id_documento,
+            DocumentacionORM.IdTipoDocumentacion == TIPO_PRUEBAS_CONOCIMIENTO,
+        ).with_for_update().first()
+        if documento is None:
+            raise HTTPException(status_code=404, detail="Prueba no encontrada.")
+        relaciones = db.query(RelacionTipoDocumentacionORM).filter(
+            RelacionTipoDocumentacionORM.IdDocumento == id_documento,
+        ).with_for_update().all()
+        propias = [r for r in relaciones if r.IdRegistroPersonal == id_registro_personal
+                   and r.IdVinculacionLaboral == id_vinculacion_laboral]
+        if len(propias) != 1:
+            raise HTTPException(status_code=404 if not propias else 409,
+                                detail="No se identificó una relación documental única para el trabajador y ciclo.")
+        db.delete(propias[0])
+        db.flush()
+        if len(relaciones) == 1:
+            db.delete(documento)
+        db.commit()
+        return {"ok": True, "IdDocumento": id_documento}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="No fue posible eliminar la prueba.") from error

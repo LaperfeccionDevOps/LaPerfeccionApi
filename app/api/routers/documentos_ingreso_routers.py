@@ -19,7 +19,7 @@ router = APIRouter(
 
 # Tipos documentales que permiten conservar y consultar
 # varios archivos para un mismo trabajador.
-TIPOS_DOCUMENTALES_MULTIPLES = (36, 64)
+TIPOS_DOCUMENTALES_MULTIPLES = (21, 36, 64)
 
 
 def _norm(s: str) -> str:
@@ -288,7 +288,7 @@ def _consultar_documentos_ingreso(
                 WHERE
                     r."IdRegistroPersonal" = :id
                     {filtro_vinculacion}
-                    AND T."IdTipoDocumentacion" NOT IN (36, 64)
+                    AND T."IdTipoDocumentacion" NOT IN (21, 36, 64)
                     AND {_categoria_documental_sql()}
                 ORDER BY
                     T."IdTipoDocumentacion" ASC,
@@ -305,6 +305,7 @@ def _consultar_documentos_ingreso(
 
             /*
              * Documentos múltiples:
+             * 21 = Pruebas de conocimiento
              * 36 = Entrega de dotación
              * 64 = Otro sí
              *
@@ -327,7 +328,7 @@ def _consultar_documentos_ingreso(
             WHERE
                 r."IdRegistroPersonal" = :id
                 {filtro_vinculacion}
-                AND T."IdTipoDocumentacion" IN (36, 64)
+                AND T."IdTipoDocumentacion" IN (21, 36, 64)
                 AND {_categoria_documental_sql()}
         ) AS resultado
         {filtro_documento}
@@ -475,7 +476,7 @@ def _consultar_documentos_por_vinculacion_para_historial(
                     WHERE
                         r."IdRegistroPersonal" = :id
                         AND r."IdVinculacionLaboral" = :id_vinculacion
-                        AND T."IdTipoDocumentacion" NOT IN (36, 64)
+                        AND T."IdTipoDocumentacion" NOT IN (21, 36, 64)
                         AND {_categoria_documental_sql()}
                     ORDER BY
                         T."IdTipoDocumentacion" ASC,
@@ -500,7 +501,7 @@ def _consultar_documentos_por_vinculacion_para_historial(
                 WHERE
                     r."IdRegistroPersonal" = :id
                     AND r."IdVinculacionLaboral" = :id_vinculacion
-                    AND T."IdTipoDocumentacion" IN (36, 64)
+                    AND T."IdTipoDocumentacion" IN (21, 36, 64)
                     AND {_categoria_documental_sql()}
             ) AS resultado
             ORDER BY
@@ -603,7 +604,7 @@ def _consultar_documentos_legacy(
                     WHERE
                         r."IdRegistroPersonal" = :id
                         AND r."IdVinculacionLaboral" IS NULL
-                        AND T."IdTipoDocumentacion" NOT IN (36, 64)
+                        AND T."IdTipoDocumentacion" NOT IN (21, 36, 64)
                         AND {_categoria_documental_sql()}
                     ORDER BY
                         T."IdTipoDocumentacion" ASC,
@@ -628,7 +629,7 @@ def _consultar_documentos_legacy(
                 WHERE
                     r."IdRegistroPersonal" = :id
                     AND r."IdVinculacionLaboral" IS NULL
-                    AND T."IdTipoDocumentacion" IN (36, 64)
+                    AND T."IdTipoDocumentacion" IN (21, 36, 64)
                     AND {_categoria_documental_sql()}
             ) AS resultado
             ORDER BY

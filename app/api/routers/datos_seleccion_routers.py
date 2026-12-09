@@ -3948,6 +3948,13 @@ def generar_reporte_excel_seleccion(
             COALESCE(rp."Celular", '') AS telefono,
             COALESCE(rp."Email", '') AS correo,
             cg."NombreCargo" AS cargo,
+            NULLIF(CONCAT_WS(
+                ' — ',
+                NULLIF(TRIM(prq."CodigoPerfil"), ''),
+                NULLIF(TRIM(prq."DescripcionPerfil"), ''),
+                NULLIF(TRIM(prq."Observaciones"), '')
+            ), '') AS perfil,
+            zs."NombreZona" AS zona,
             rp."FechaCreacion" AS fecha_registro,
             {observaciones_select},
             mcp."MotivoCierre" AS motivo_rechazo,
@@ -3971,6 +3978,13 @@ def generar_reporte_excel_seleccion(
             ON acc."IdRegistroPersonal" = rp."IdRegistroPersonal"
         LEFT JOIN public."Cargo" cg
             ON cg."IdCargo" = acc."IdCargo"
+
+        LEFT JOIN public."AsignacionPerfilZonaSeleccion" apz
+            ON apz."IdRegistroPersonal" = rp."IdRegistroPersonal"
+        LEFT JOIN public."PerfilRQ" prq
+            ON prq."IdPerfilRQ" = apz."IdPerfilRQ"
+        LEFT JOIN public."TipoZonaSeleccion" zs
+            ON zs."IdZonaSeleccion" = apz."IdZonaSeleccion"
 
         {join_entrevista}
 
