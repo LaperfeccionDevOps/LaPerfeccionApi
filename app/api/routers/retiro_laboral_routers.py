@@ -26,6 +26,18 @@ from services.rrll_documentos_service import (
 
 router = APIRouter(prefix="/api/retiros-laborales", tags=["Retiros Laborales"])
 
+def _bloquear_retiro_editable(db: Session, id_retiro_laboral: int):
+    """Serializa la gestión con la cancelación y protege el histórico."""
+    fila = db.execute(text("""
+        SELECT "EstadoCasoRRLL" FROM public."RetiroLaboral"
+        WHERE "IdRetiroLaboral" = :id FOR UPDATE
+    """), {"id": id_retiro_laboral}).mappings().first()
+    if fila is None:
+        raise HTTPException(status_code=404, detail="Retiro laboral no encontrado.")
+    if (fila["EstadoCasoRRLL"] or "").strip().upper() == "CANCELADO":
+        raise HTTPException(status_code=409, detail="El retiro está cancelado. Solo se permite consulta.")
+
+
 
 @router.get("/motivos")
 def listar_motivos_retiro(db: Session = Depends(get_db)):
@@ -317,6 +329,7 @@ def dashboard_indicadores_rrll(
                 LEFT JOIN public."TipificacionRetiro" tr
                     ON tr."IdTipificacionRetiro" = rl."IdTipificacionRetiro"
                 WHERE {filtro_periodo}
+                  AND rl."EstadoCasoRRLL" <> 'CANCELADO'
             )
         """
 
@@ -580,6 +593,7 @@ def dashboard_indicadores_rrll(
                         rl."FechaCreacion"
                     )
                 ) = :anio_grafica
+                  AND rl."EstadoCasoRRLL" <> 'CANCELADO'
                   AND (:id_cliente IS NULL OR rl."IdCliente" = :id_cliente)
                 GROUP BY 1
             ),
@@ -593,6 +607,7 @@ def dashboard_indicadores_rrll(
                 ) IN ('ENVIADO_NOMINA', 'CERRADO')
                   AND rl."FechaCierre" IS NOT NULL
                   AND EXTRACT(YEAR FROM rl."FechaCierre") = :anio_grafica
+                  AND rl."EstadoCasoRRLL" <> 'CANCELADO'
                   AND (:id_cliente IS NULL OR rl."IdCliente" = :id_cliente)
                 GROUP BY 1
             )
@@ -767,9 +782,19 @@ def listar_bandeja_retiros_rrll(db: Session = Depends(get_db)):
                 rl."FechaRetiro",
                 rl."FechaEnvioOperaciones",
                 rl."EstadoCasoRRLL",
+                rl."FechaCreacion", rl."FechaCancelacion", rl."MotivoCancelacion", rl."UsuarioCancelacion",
+                rl."IdUsuarioCancelacion", rl."NombreUsuarioCancelacion",
+                rl."IdUsuarioCreacion",
+                (SELECT r."IdRQOperaciones" FROM public."RQOperaciones" r
+                 WHERE r."IdRetiroLaboral" = rl."IdRetiroLaboral"
+                 ORDER BY r."IdRQOperaciones" DESC LIMIT 1) AS "IdRQOperaciones",
+                (SELECT r."ConsecutivoRQ" FROM public."RQOperaciones" r
+                 WHERE r."IdRetiroLaboral" = rl."IdRetiroLaboral"
+                 ORDER BY r."IdRQOperaciones" DESC LIMIT 1) AS "ConsecutivoRQ",
                 ps."IdPazYSalvo",
                 psd."EstadoPazYSalvo",
                 CASE
+                    WHEN rl."EstadoCasoRRLL" = 'CANCELADO' THEN 'CANCELADOS'
                     WHEN UPPER(TRIM(COALESCE(rl."EstadoCasoRRLL", ''))) =
                          'PENDIENTE_OPERACIONES'
                         THEN 'ABIERTOS_OPERACIONES'
@@ -805,7 +830,7 @@ def listar_bandeja_retiros_rrll(db: Session = Depends(get_db)):
                 ORDER BY d."IdPazYSalvoDetalle" DESC
                 LIMIT 1
             ) psd ON true
-            WHERE (
+            WHERE (rl."EstadoCasoRRLL" = 'CANCELADO' OR
                 (
                     UPPER(TRIM(COALESCE(rl."EstadoCasoRRLL", ''))) =
                         'PENDIENTE_OPERACIONES'
@@ -824,6 +849,7 @@ def listar_bandeja_retiros_rrll(db: Session = Depends(get_db)):
                     ELSE 1
                 END,
                 COALESCE(
+                    rl."FechaCancelacion",
                     rl."FechaEnvioOperaciones",
                     rl."FechaProceso",
                     rl."FechaCreacion"
@@ -848,6 +874,7 @@ def listar_bandeja_retiros_rrll(db: Session = Depends(get_db)):
             "data": {
                 "abiertos_operaciones": abiertos_operaciones,
                 "cerrados_operaciones": cerrados_operaciones,
+                "cancelados": [row for row in rows if row.get("GrupoBandeja") == "CANCELADOS"],
             },
         }
 
@@ -1154,6 +1181,7 @@ def actualizar_estado_retiro_laboral(
     db: Session = Depends(get_db)
 ):
     try:
+        _bloquear_retiro_editable(db, id_retiro_laboral)
         retiro_row = db.execute(
             text("""
                 SELECT
@@ -1178,6 +1206,9 @@ def actualizar_estado_retiro_laboral(
         estado_destino = (
             payload.EstadoCasoRRLL or ""
         ).strip().upper()
+
+        if estado_destino == "CANCELADO":
+            raise HTTPException(status_code=409, detail="Use la cancelación integral desde Operaciones.")
 
         # Motivos que por regla de negocio no requieren tipificación:
         # 2  = Terminación con justa causa / abandono de cargo
@@ -1255,8 +1286,12 @@ def actualizar_estado_retiro_laboral(
                     SELECT "IdPazYSalvo"
                     FROM public."PazYSalvoOperaciones"
                     WHERE "IdRetiroLaboral" = :id_retiro_laboral
-                       OR "IdRegistroPersonal" = :id_registro_personal
-                    ORDER BY "IdPazYSalvo" DESC
+                       OR ("IdRegistroPersonal" = :id_registro_personal
+                       AND "IdRetiroLaboral" IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM public."PazYSalvoOperacionesDetalle" d
+                           WHERE d."IdPazYSalvo" = "PazYSalvoOperaciones"."IdPazYSalvo"
+                             AND d."EstadoPazYSalvo" = 'CANCELADO'))
+                    ORDER BY ("IdRetiroLaboral" = :id_retiro_laboral) DESC NULLS LAST, "IdPazYSalvo" DESC
                     LIMIT 1;
                 """),
                 {
@@ -1363,6 +1398,7 @@ def actualizar_detalle_retiro_laboral(
     db: Session = Depends(get_db)
 ):
     try:
+        _bloquear_retiro_editable(db, id_retiro_laboral)
         query_retiro_actual = text("""
             SELECT
                 "IdRetiroLaboral",
@@ -1437,8 +1473,12 @@ def actualizar_detalle_retiro_laboral(
                 SELECT "IdPazYSalvo"
                 FROM public."PazYSalvoOperaciones"
                 WHERE "IdRetiroLaboral" = :id_retiro_laboral
-                   OR "IdRegistroPersonal" = :id_registro_personal
-                ORDER BY "IdPazYSalvo" DESC
+                   OR ("IdRegistroPersonal" = :id_registro_personal
+                       AND "IdRetiroLaboral" IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM public."PazYSalvoOperacionesDetalle" d
+                           WHERE d."IdPazYSalvo" = "PazYSalvoOperaciones"."IdPazYSalvo"
+                             AND d."EstadoPazYSalvo" = 'CANCELADO'))
+                ORDER BY ("IdRetiroLaboral" = :id_retiro_laboral) DESC NULLS LAST, "IdPazYSalvo" DESC
                 LIMIT 1;
             """)
 
@@ -1526,6 +1566,7 @@ def generar_primer_llamado_endpoint(
     db: Session = Depends(get_db)
 ):
     try:
+        _bloquear_retiro_editable(db, id_retiro_laboral)
         row = generar_y_registrar_primer_llamado(
             db=db,
             id_retiro_laboral=id_retiro_laboral,
@@ -1539,6 +1580,7 @@ def generar_primer_llamado_endpoint(
         }
 
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1554,6 +1596,7 @@ def generar_segundo_llamado_endpoint(
     db: Session = Depends(get_db)
 ):
     try:
+        _bloquear_retiro_editable(db, id_retiro_laboral)
         row = generar_y_registrar_segundo_llamado(
             db=db,
             id_retiro_laboral=id_retiro_laboral,
@@ -1567,6 +1610,7 @@ def generar_segundo_llamado_endpoint(
         }
 
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1582,6 +1626,7 @@ def generar_carta_finalizacion_endpoint(
     db: Session = Depends(get_db)
 ):
     try:
+        _bloquear_retiro_editable(db, id_retiro_laboral)
         row = generar_y_registrar_carta_finalizacion(
             db=db,
             id_retiro_laboral=id_retiro_laboral,
@@ -1595,6 +1640,7 @@ def generar_carta_finalizacion_endpoint(
         }
 
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1610,6 +1656,7 @@ def generar_paquete_retiro_endpoint(
     db: Session = Depends(get_db)
 ):
     try:
+        _bloquear_retiro_editable(db, id_retiro_laboral)
         row = generar_y_registrar_paquete_retiro(
             db=db,
             id_retiro_laboral=id_retiro_laboral,
@@ -1623,6 +1670,7 @@ def generar_paquete_retiro_endpoint(
         }
 
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1641,6 +1689,7 @@ def obtener_documentos_retiro_carpeta_digital(
             SELECT "IdRetiroLaboral"
 FROM public."RetiroLaboral"
 WHERE "IdRegistroPersonal" = :id_registro_personal
+  AND "EstadoCasoRRLL" <> 'CANCELADO'
 ORDER BY "IdRetiroLaboral" DESC
 LIMIT 1;
         """)

@@ -7,7 +7,6 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from infrastructure.db.deps import get_db
@@ -208,38 +207,19 @@ def _validar_estado_caso(valor: str) -> str:
     return v
 
 
-def _obtener_fecha_ultimo_dia_laborado(db: Session, id_registro_personal: int):
-    try:
-        q_paz_ops = text("""
-            SELECT "FechaUltimoDiaLaborado"
-            FROM public."PazYSalvoOperaciones"
-            WHERE "IdRegistroPersonal" = :id_registro_personal
-            ORDER BY "IdPazYSalvo" DESC
-            LIMIT 1;
-        """)
-        paz = db.execute(q_paz_ops, {"id_registro_personal": id_registro_personal}).mappings().first()
-        if paz and paz.get("FechaUltimoDiaLaborado"):
-            return paz["FechaUltimoDiaLaborado"]
-    except ProgrammingError:
-        db.rollback()
-    except Exception:
-        db.rollback()
-
-    try:
-        q_paz = text("""
-            SELECT "FechaUltimoDiaLaborado"
-            FROM public."PazYSalvo"
-            WHERE "IdRegistroPersonal" = :id_registro_personal
-            ORDER BY "IdPazYSalvo" DESC
-            LIMIT 1;
-        """)
-        paz2 = db.execute(q_paz, {"id_registro_personal": id_registro_personal}).mappings().first()
-        if paz2 and paz2.get("FechaUltimoDiaLaborado"):
-            return paz2["FechaUltimoDiaLaborado"]
-    except Exception:
-        db.rollback()
-
-    return None
+def _obtener_fecha_ultimo_dia_laborado(db: Session, id_registro_personal: int, id_retiro_laboral: int | None = None):
+    if id_retiro_laboral is None:
+        return None
+    paz = db.execute(text("""
+        SELECT p."FechaUltimoDiaLaborado"
+        FROM public."PazYSalvoOperaciones" p
+        JOIN public."RetiroLaboral" rl ON rl."IdRetiroLaboral" = p."IdRetiroLaboral"
+        WHERE p."IdRegistroPersonal" = :id_registro_personal
+          AND p."IdRetiroLaboral" = :id_retiro_laboral
+          AND rl."EstadoCasoRRLL" <> 'CANCELADO'
+        ORDER BY p."IdPazYSalvo" DESC LIMIT 1
+    """), {"id_registro_personal": id_registro_personal, "id_retiro_laboral": id_retiro_laboral}).mappings().first()
+    return paz["FechaUltimoDiaLaborado"] if paz else None
 
 
 def _vincular_entrevista_pendiente_a_retiro(
@@ -600,10 +580,9 @@ def buscar_trabajador_detalle_por_documento(
               rl."Activo"
             FROM public."RetiroLaboral" rl
             WHERE rl."IdRegistroPersonal" = rp."IdRegistroPersonal"
-              AND UPPER(COALESCE(rl."EstadoCasoRRLL", '')) <> 'PENDIENTE_OPERACIONES'
             ORDER BY rl."IdRetiroLaboral" DESC
             LIMIT 1
-        ) rrll ON true
+        ) rrll ON UPPER(COALESCE(rrll."EstadoCasoRRLL", '')) NOT IN ('PENDIENTE_OPERACIONES', 'CANCELADO')
 
         LEFT JOIN LATERAL (
             SELECT
@@ -670,7 +649,7 @@ def buscar_trabajador_detalle_por_documento(
 
     out = dict(row)
 
-    fecha_ultimo_dia = _obtener_fecha_ultimo_dia_laborado(db, out["IdRegistroPersonal"])
+    fecha_ultimo_dia = _obtener_fecha_ultimo_dia_laborado(db, out["IdRegistroPersonal"], out.get("IdRetiroLaboral"))
     out["FechaUltimoDiaLaborado"] = fecha_ultimo_dia.isoformat() if fecha_ultimo_dia else None
 
     return out
@@ -701,6 +680,10 @@ def validar_retiro_activo(
         WHERE "IdRegistroPersonal" = :id_registro_personal
           -- PENDIENTE_OPERACIONES se excluye de forma intencional:
           -- el retiro existe, pero todavía no ha sido enviado a RRLL.
+          AND "IdRetiroLaboral" = (
+              SELECT MAX(rl."IdRetiroLaboral") FROM public."RetiroLaboral" rl
+              WHERE rl."IdRegistroPersonal" = :id_registro_personal
+          )
           AND UPPER(COALESCE("EstadoCasoRRLL", '')) IN (
               'ABIERTO',
               'ENVIADO_NOMINA',
@@ -713,7 +696,7 @@ def validar_retiro_activo(
 
     active = db.execute(q, {"id_registro_personal": id_registro_personal}).mappings().first()
 
-    fecha_ultimo_dia = _obtener_fecha_ultimo_dia_laborado(db, id_registro_personal)
+    fecha_ultimo_dia = _obtener_fecha_ultimo_dia_laborado(db, id_registro_personal, active["IdRetiroLaboral"] if active else None)
 
     if active:
         retiro = dict(active)
@@ -980,6 +963,13 @@ def actualizar_motivo_retiro_rrll(
     """)
 
     try:
+        estado = db.execute(text('''
+            SELECT "EstadoCasoRRLL" FROM public."RetiroLaboral"
+            WHERE "IdRetiroLaboral" = :id FOR UPDATE
+        '''), {"id": id_retiro_laboral}).scalar_one_or_none()
+        if estado == "CANCELADO":
+            db.rollback()
+            raise HTTPException(status_code=409, detail="El retiro está cancelado. Solo se permite consulta.")
         updated = db.execute(
             q_update,
             {
@@ -1074,13 +1064,17 @@ def actualizar_retiro_laboral(
             "Activo"
         FROM public."RetiroLaboral"
         WHERE "IdRetiroLaboral" = :id_retiro_laboral
-        LIMIT 1;
+        LIMIT 1 FOR UPDATE;
     """)
 
     current = db.execute(q_get, {"id_retiro_laboral": id_retiro_laboral}).mappings().first()
 
     if not current:
         raise HTTPException(status_code=404, detail="No existe el retiro a actualizar.")
+
+    if current["EstadoCasoRRLL"] == "CANCELADO":
+        db.rollback()
+        raise HTTPException(status_code=409, detail="El retiro está cancelado. Solo se permite consulta.")
 
     nuevo_estado_caso = None
 
@@ -1228,7 +1222,7 @@ def actualizar_retiro_laboral(
                         SELECT "IdPazYSalvo"
                         FROM public."PazYSalvoOperaciones"
                         WHERE "IdRetiroLaboral" = :id_retiro_laboral
-                           OR "IdRegistroPersonal" = :id_registro_personal
+                          AND "IdRegistroPersonal" = :id_registro_personal
                         ORDER BY "IdPazYSalvo" DESC
                         LIMIT 1;
                     """),

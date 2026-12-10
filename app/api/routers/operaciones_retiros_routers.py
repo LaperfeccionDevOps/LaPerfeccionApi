@@ -492,6 +492,8 @@ def _obtener_contexto_retiro_rq(
     IdRegistroPersonal e IdCliente se toman siempre de la base de datos;
     no se confían al front para evitar inconsistencias.
     """
+    db.execute(text('SELECT "IdRetiroLaboral" FROM public."RetiroLaboral" WHERE "IdRetiroLaboral" = :id FOR UPDATE'), {"id": id_retiro_laboral})
+
     query = text("""
         SELECT
             rl."IdRetiroLaboral",
@@ -4632,6 +4634,8 @@ def enviar_rq_retiro_a_rrll(
     usuario = _normalizar_usuario(identidad["Usuario"])
 
     try:
+        db.execute(text('SELECT "IdRetiroLaboral" FROM public."RetiroLaboral" WHERE "IdRetiroLaboral" = :id FOR UPDATE'), {"id": id_retiro_laboral})
+
         contexto = db.execute(
             text("""
                 SELECT
@@ -4956,6 +4960,7 @@ async def guardar_retiro_operaciones(
     ids_evidencias: list[int] = []
 
     try:
+        identidad_creador = _obtener_usuario_actual_rq(current)
         usuario = _normalizar_usuario(UsuarioActualizacion)
         observacion = _normalizar_texto_opcional(Observacion)
 
@@ -5181,7 +5186,8 @@ async def guardar_retiro_operaciones(
                 "Activo",
                 "FechaCreacion",
                 "FechaActualizacion",
-                "UsuarioActualizacion"
+                "UsuarioActualizacion",
+                "IdUsuarioCreacion"
             )
             VALUES (
                 :id_vinculacion_laboral,
@@ -5196,7 +5202,8 @@ async def guardar_retiro_operaciones(
                 true,
                 CURRENT_TIMESTAMP,
                 CURRENT_TIMESTAMP,
-                :usuario_actualizacion
+                :usuario_actualizacion,
+                :id_usuario_creacion
             )
             RETURNING "IdRetiroLaboral";
         """)
@@ -5211,6 +5218,7 @@ async def guardar_retiro_operaciones(
                 "fecha_retiro": FechaUltimoDiaLaborado,
                 "observacion_general": observacion,
                 "usuario_actualizacion": usuario,
+                "id_usuario_creacion": identidad_creador["IdUsuario"],
             },
         ).scalar_one()
 
@@ -5869,3 +5877,152 @@ def vista_previa_paz_salvo_stefania_qa(
             "Cache-Control": "no-store",
         },
     )
+
+# Cancelación integral de retiros pendientes o enviados a RRLL.
+
+
+@router.get("/proceso-activo/por-documento/{numero_identificacion}")
+def consultar_retiro_activo_por_documento(
+    numero_identificacion: str,
+    db: Session = Depends(get_db),
+    current=Depends(require_operaciones_retiros),
+):
+    identidad = _obtener_usuario_actual_rq(current)
+    filas = db.execute(text('''SELECT rl."IdRetiroLaboral", rl."IdRegistroPersonal",
+        rl."IdUsuarioCreacion", rl."EstadoCasoRRLL", rl."FechaCreacion",
+        rl."FechaEnvioOperaciones", rp."IdEstadoProceso", rp."NumeroIdentificacion",
+        TRIM(COALESCE(rp."Nombres", '') || ' ' || COALESCE(rp."Apellidos", '')) AS "NombreCompleto",
+        ps."IdPazYSalvo", pd."EstadoPazYSalvo", rq."IdRQOperaciones", rq."EstadoRQ"
+        FROM public."RetiroLaboral" rl
+        JOIN public."RegistroPersonal" rp ON rp."IdRegistroPersonal" = rl."IdRegistroPersonal"
+        LEFT JOIN public."PazYSalvoOperaciones" ps ON ps."IdRetiroLaboral" = rl."IdRetiroLaboral"
+        LEFT JOIN public."PazYSalvoOperacionesDetalle" pd ON pd."IdPazYSalvo" = ps."IdPazYSalvo"
+        LEFT JOIN public."RQOperaciones" rq ON rq."IdRetiroLaboral" = rl."IdRetiroLaboral" AND rq."Activo" = true
+        WHERE rp."NumeroIdentificacion"::text = :documento AND rl."Activo" = true
+        AND rl."EstadoCasoRRLL" IN ('PENDIENTE_OPERACIONES', 'ABIERTO') LIMIT 2'''),
+        {"documento": numero_identificacion.strip()}).mappings().all()
+    if len(filas) > 1:
+        raise HTTPException(409, "Existen múltiples registros asociados; requiere revisión.")
+    if not filas:
+        return {"success": True, "data": None}
+    dato = dict(filas[0])
+    creador = dato.pop("IdUsuarioCreacion")
+    dato["PuedeCancelar"] = (5 in _roles_ids_actuales(current) or
+        (creador is not None and str(creador) == str(identidad["IdUsuario"])))
+    dato["SoloConsulta"] = dato["EstadoCasoRRLL"] == "ABIERTO"
+    return {"success": True, "data": dato}
+
+
+class CancelarRetiroOperacionesIn(BaseModel):
+    MotivoCancelacion: str
+
+
+@router.post("/proceso/{id_retiro_laboral}/cancelar")
+def cancelar_retiro_operaciones(
+    id_retiro_laboral: int,
+    payload: CancelarRetiroOperacionesIn,
+    db: Session = Depends(get_db),
+    current=Depends(require_operaciones_retiros),
+):
+    motivo = payload.MotivoCancelacion.strip()
+    if not motivo or len(motivo) > 5000:
+        raise HTTPException(422, "El motivo debe contener entre 1 y 5000 caracteres.")
+    identidad = _obtener_usuario_actual_rq(current)
+    usuario = identidad["Usuario"].strip()
+    # La autoría histórica del paz y salvo proviene del cliente, no de una
+    # identidad autenticada verificable. No usarla como autorización.
+    es_superadmin = 5 in _roles_ids_actuales(current)
+    if not usuario or len(usuario) > 150:
+        raise HTTPException(409, "Identidad de auditoría no válida.")
+    params = {"id": id_retiro_laboral, "usuario": usuario, "motivo": motivo,
+              "id_usuario": identidad["IdUsuario"], "nombre_usuario": identidad["NombreCompleto"]}
+    try:
+        # Limitar la espera por concurrencia sin bloquear tablas completas.
+        db.execute(text("SET LOCAL lock_timeout = '3s'"))
+        retiro = db.execute(text('''SELECT * FROM public."RetiroLaboral"
+            WHERE "IdRetiroLaboral" = :id FOR UPDATE'''), params).mappings().first()
+        if not retiro:
+            raise HTTPException(404, "Retiro no encontrado.")
+        creador = retiro["IdUsuarioCreacion"]
+        if not es_superadmin and (creador is None or str(creador) != str(identidad["IdUsuario"])):
+            raise HTTPException(403, "Solo el usuario creador del retiro puede cancelarlo.")
+        estado = retiro["EstadoCasoRRLL"]
+        enviado = estado == "ABIERTO"
+        if not retiro["Activo"] or estado not in {"PENDIENTE_OPERACIONES", "ABIERTO"}:
+            raise HTTPException(409, "El retiro no está en una etapa elegible para cancelación.")
+        if enviado != bool(retiro["FechaEnvioOperaciones"]):
+            raise HTTPException(409, "La fecha de envío no coincide con el estado del retiro.")
+        if (retiro["FechaEnvioNomina"] or retiro["FechaCierre"]
+            or retiro["FechaPagoLiquidacion"] or retiro["FechaValidacionRRLL"]
+            or retiro["UsuarioValidacionRRLL"] or retiro["DescripcionRetiroRRLL"]
+            or (retiro["EstadoValidacionRRLL"] or "PENDIENTE") != "PENDIENTE"):
+            raise HTTPException(409, "El retiro presenta gestión posterior o datos de cierre.")
+        params.update(rp=retiro["IdRegistroPersonal"], vl=retiro["IdVinculacionLaboral"])
+        trabajador = db.execute(text('''SELECT "IdEstadoProceso" FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :rp FOR UPDATE'''), params).scalar_one_or_none()
+        ciclos = db.execute(text('''SELECT "IdVinculacionLaboral", "IdEmpresaContratante", "FechaRetiro"
+            FROM public."VinculacionLaboral" WHERE "IdRegistroPersonal" = :rp
+            AND "EstadoVinculacion" = 'ACTIVO' FOR UPDATE '''), params).mappings().all()
+        if (trabajador != (30 if enviado else 25) or len(ciclos) != 1 or ciclos[0]["IdVinculacionLaboral"] != params["vl"]
+            or not ciclos[0]["IdEmpresaContratante"] or ciclos[0]["FechaRetiro"] is not None):
+            raise HTTPException(409, "No se pudo confirmar la vinculación laboral activa original.")
+        if db.execute(text('''SELECT 1 FROM public."RetiroLaboral" WHERE "IdRegistroPersonal" = :rp
+            AND "Activo" = true AND "IdRetiroLaboral" <> :id LIMIT 1'''), params).first():
+            raise HTTPException(409, "Existe otro retiro activo para el trabajador.")
+        db.execute(text('SELECT "IdPazYSalvo" FROM public."PazYSalvoOperaciones" WHERE "IdRetiroLaboral" = :id ORDER BY "IdPazYSalvo" FOR UPDATE'), params).all()
+        db.execute(text('SELECT pd."IdPazYSalvo" FROM public."PazYSalvoOperacionesDetalle" pd JOIN public."PazYSalvoOperaciones" ps ON ps."IdPazYSalvo" = pd."IdPazYSalvo" WHERE ps."IdRetiroLaboral" = :id ORDER BY pd."IdPazYSalvo" FOR UPDATE OF pd'), params).all()
+        paz = db.execute(text('''SELECT ps."IdPazYSalvo", ps."IdRegistroPersonal", pd."EstadoPazYSalvo"
+            FROM public."PazYSalvoOperaciones" ps LEFT JOIN public."PazYSalvoOperacionesDetalle" pd
+            ON pd."IdPazYSalvo" = ps."IdPazYSalvo" WHERE ps."IdRetiroLaboral" = :id'''), params).mappings().all()
+        if len(paz) != 1 or paz[0]["IdRegistroPersonal"] != params["rp"] or paz[0]["EstadoPazYSalvo"] not in {"ABIERTO", "CERRADO"}:
+            raise HTTPException(409, "Paz y salvo ausente o inconsistente.")
+        if enviado and paz[0]["EstadoPazYSalvo"] != "CERRADO":
+            raise HTTPException(409, "El paz y salvo enviado debe estar cerrado.")
+        params["ps"] = paz[0]["IdPazYSalvo"]
+        rqs = db.execute(text('''SELECT * FROM public."RQOperaciones"
+            WHERE "IdRetiroLaboral" = :id OR "IdPazYSalvo" = :ps ORDER BY "IdRQOperaciones" FOR UPDATE'''), params).mappings().all()
+        if enviado and not rqs:
+            raise HTTPException(409, "No se encontró la RQ original del retiro enviado.")
+        if len(rqs) > 1:
+            raise HTTPException(409, "Existen múltiples RQ asociadas; requiere revisión.")
+        if rqs:
+            rq = rqs[0]
+            if (rq["IdRetiroLaboral"] != id_retiro_laboral or rq["IdPazYSalvo"] != params["ps"]
+                or rq["IdRegistroPersonal"] != params["rp"] or not rq["Activo"]
+                or rq["TipoRQ"] != "REEMPLAZO" or rq["EstadoRQ"] not in ({"ENVIADO_RRLL", "ENVIADO_SELECCION", "EN_PROCESO"} if enviado else {"PENDIENTE_OPERACIONES", "LISTO_PARA_ENVIO"})
+                or bool(rq["EnviadoRRLL"]) != enviado or bool(rq["FechaEnvioRRLL"]) != enviado
+                or (not enviado and (rq["EnviadoSeleccion"] or rq["FechaEnvioSeleccion"]))
+                or bool(rq["EnviadoSeleccion"]) != bool(rq["FechaEnvioSeleccion"])):
+                raise HTTPException(409, "RQ asociada no elegible para cancelación.")
+            params["rq"] = rq["IdRQOperaciones"]
+            if db.execute(text('''SELECT 1 FROM public."RQCandidato" WHERE "IdRQOperaciones" = :rq LIMIT 1'''), params).first():
+                raise HTTPException(409, "La RQ tiene historial de candidatos; requiere revisión.")
+            db.execute(text('''UPDATE public."RQOperaciones" SET "EstadoRQ" = 'CANCELADO', "Activo" = false,
+                "FechaActualizacion" = CURRENT_TIMESTAMP, "UsuarioActualizacion" = :usuario
+                WHERE "IdRQOperaciones" = :rq'''), params)
+        db.execute(text('''UPDATE public."PazYSalvoOperacionesDetalle" SET "EstadoPazYSalvo" = 'CANCELADO',
+            "FechaActualizacion" = CURRENT_TIMESTAMP, "UsuarioActualizacion" = :usuario
+            WHERE "IdPazYSalvo" = :ps'''), params)
+        resultado = db.execute(text('''UPDATE public."RetiroLaboral" SET "EstadoCasoRRLL" = 'CANCELADO',
+            "Activo" = false, "MotivoCancelacion" = :motivo, "FechaCancelacion" = CURRENT_TIMESTAMP,
+            "UsuarioCancelacion" = :usuario, "IdUsuarioCancelacion" = :id_usuario,
+            "NombreUsuarioCancelacion" = :nombre_usuario, "FechaActualizacion" = CURRENT_TIMESTAMP,
+            "UsuarioActualizacion" = :usuario WHERE "IdRetiroLaboral" = :id
+            RETURNING "IdRetiroLaboral", "EstadoCasoRRLL", "MotivoCancelacion", "FechaCancelacion", "UsuarioCancelacion", "IdUsuarioCancelacion", "NombreUsuarioCancelacion", "FechaCreacion"'''), params).mappings().one()
+        if enviado:
+            actualizado = db.execute(text('''UPDATE public."RegistroPersonal"
+                SET "IdEstadoProceso" = 25, "FechaActualizacion" = CURRENT_TIMESTAMP,
+                    "UsuarioActualizacion" = :usuario
+                WHERE "IdRegistroPersonal" = :rp AND "IdEstadoProceso" = 30'''), params)
+            if actualizado.rowcount != 1:
+                raise HTTPException(409, "No se pudo restablecer el estado contratado.")
+        respuesta = dict(resultado)
+        respuesta.update(IdPazYSalvo=params["ps"], IdRQOperaciones=params.get("rq"), IdEstadoProceso=25)
+        db.commit()
+        return respuesta
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(409, "No se completó la cancelación. Revise los registros o vuelva a intentar si existe una operación concurrente.")

@@ -231,7 +231,7 @@ def _asegurar_festivos_anio(db: Session, anio: int) -> None:
             ),
             {"fecha": fecha_festivo, "nombre": nombre},
         )
-    db.commit()
+    # La transacción pertenece al endpoint llamador; no liberar sus bloqueos aquí.
 
 
 def _festivos_entre(db: Session, inicio: date, fin: date) -> set[date]:
@@ -400,7 +400,11 @@ CONSULTA_BASE_RQ_SELECCION = """
         mvrq."Nombre" AS "NombreMotivoVacanteCatalogo",
         COALESCE(NULLIF(TRIM(mvrq."Nombre"), ''), NULLIF(TRIM(rq."MotivoVacante"), '')) AS "NombreMotivoVacanteFinal",
         rl."EstadoCasoRRLL",
-        rl."FechaEnvioOperaciones"
+        rl."FechaEnvioOperaciones",
+        rl."FechaCreacion" AS "FechaCreacionRetiro",
+        rl."MotivoCancelacion", rl."FechaCancelacion",
+        rl."UsuarioCancelacion", rl."IdUsuarioCancelacion",
+        rl."NombreUsuarioCancelacion"
 
     FROM public."RQOperaciones" rq
     LEFT JOIN public."RetiroLaboral" rl
@@ -608,6 +612,11 @@ def _serializar_rq_seleccion(db: Session, row, incluir_candidatos: bool = True) 
     cantidad_pendientes = max(cantidad_solicitada - cantidad_contratados, 0)
     estado_bandeja = _estado_bandeja_por_cobertura(cantidad_solicitada, candidatos)
 
+    cancelada = row["EstadoRQ"] == "CANCELADO" or row["EstadoCasoRRLL"] == "CANCELADO"
+    if cancelada:
+        estado_bandeja = "CANCELADO"
+        cantidad_pendientes = 0
+        cantidad_contratados = 0
     hoy = datetime.now(TZ_COLOMBIA).date()
 
     # Días en proceso de la RQ:
@@ -630,6 +639,9 @@ def _serializar_rq_seleccion(db: Session, row, incluir_candidatos: bool = True) 
         fecha_cierre_cobertura = None
         fecha_fin_gestion_rq = hoy
 
+    if cancelada:
+        fecha_fin_gestion_rq = _a_datetime_colombia(row["FechaCancelacion"])
+        fecha_fin_gestion_rq = fecha_fin_gestion_rq.date() if fecha_fin_gestion_rq else None
     dias_gestion_rq = _dias_habiles_inclusivos(
         db,
         fecha_recibido,
@@ -646,7 +658,7 @@ def _serializar_rq_seleccion(db: Session, row, incluir_candidatos: bool = True) 
         "CantidadSolicitada": cantidad_solicitada,
         "CantidadContratados": cantidad_contratados,
         "CantidadPendientes": cantidad_pendientes,
-        "CoberturaCompleta": cantidad_contratados >= cantidad_solicitada,
+        "CoberturaCompleta": not cancelada and cantidad_contratados >= cantidad_solicitada,
         "EnviadoSeleccion": bool(row["EnviadoSeleccion"]),
         "FechaEnvioSeleccion": row["FechaEnvioSeleccion"],
         "FechaRecibidoSeleccion": fecha_recibido,
@@ -701,6 +713,12 @@ def _serializar_rq_seleccion(db: Session, row, incluir_candidatos: bool = True) 
         "FechaEnvioOperaciones": row["FechaEnvioOperaciones"],
         "FechaCreacion": row["FechaCreacion"],
         "FechaActualizacion": row["FechaActualizacion"],
+        "FechaCreacionRetiro": row["FechaCreacionRetiro"],
+        "MotivoCancelacion": row["MotivoCancelacion"],
+        "FechaCancelacion": row["FechaCancelacion"],
+        "UsuarioCancelacion": row["UsuarioCancelacion"],
+        "IdUsuarioCancelacion": str(row["IdUsuarioCancelacion"]) if row["IdUsuarioCancelacion"] else None,
+        "NombreUsuarioCancelacion": row["NombreUsuarioCancelacion"] or row["UsuarioCancelacion"],
         "Candidatos": candidatos,
     }
 
@@ -711,7 +729,7 @@ def _obtener_rq_row(db: Session, id_rq_operaciones: int):
             CONSULTA_BASE_RQ_SELECCION
             + """
             WHERE rq."IdRQOperaciones" = :id_rq_operaciones
-              AND COALESCE(rq."Activo", true) = true
+              AND (COALESCE(rq."Activo", true) = true OR rq."EstadoRQ" = 'CANCELADO')
               AND COALESCE(rq."EnviadoSeleccion", false) = true
               AND rq."FechaEnvioSeleccion" IS NOT NULL
               AND NULLIF(TRIM(COALESCE(rq."TipoRQ", '')), '') IS NOT NULL
@@ -722,13 +740,18 @@ def _obtener_rq_row(db: Session, id_rq_operaciones: int):
     ).mappings().first()
 
 
-def _validar_rq(db: Session, id_rq_operaciones: int):
+def _validar_rq(db: Session, id_rq_operaciones: int, *, solo_consulta: bool = False):
+    if not solo_consulta:
+        # Serializar las escrituras con la cancelación de Operaciones.
+        db.execute(text('SELECT "IdRQOperaciones" FROM public."RQOperaciones" WHERE "IdRQOperaciones" = :id FOR UPDATE'), {"id": id_rq_operaciones})
     row = _obtener_rq_row(db, id_rq_operaciones)
     if not row:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="La RQ no existe o todavía no ha sido enviada formalmente a Selección.",
         )
+    if not solo_consulta and (row["EstadoRQ"] == "CANCELADO" or row["EstadoCasoRRLL"] == "CANCELADO"):
+        raise HTTPException(status_code=409, detail="La RQ está cancelada y solo permite consulta.")
     return row
 
 
@@ -1126,7 +1149,7 @@ def listar_rq_recibidas_seleccion(
         text(
             CONSULTA_BASE_RQ_SELECCION
             + """
-            WHERE COALESCE(rq."Activo", true) = true
+            WHERE (COALESCE(rq."Activo", true) = true OR rq."EstadoRQ" = 'CANCELADO')
               AND COALESCE(rq."EnviadoSeleccion", false) = true
               AND rq."FechaEnvioSeleccion" IS NOT NULL
               AND NULLIF(TRIM(COALESCE(rq."TipoRQ", '')), '') IS NOT NULL
@@ -1150,6 +1173,9 @@ def listar_rq_recibidas_seleccion(
     for row in rows:
         item = _serializar_rq_seleccion(db, row)
 
+        if item["EstadoBandeja"] == "CANCELADO":
+            data.append(item)
+            continue
         if item["CoberturaCompleta"]:
             estado_esperado = "CUBIERTA"
         elif any(c["ActivoVinculacion"] for c in item["Candidatos"]):
@@ -1169,7 +1195,8 @@ def listar_rq_recibidas_seleccion(
                     SET "EstadoRQ" = :estado,
                         "FechaActualizacion" = CURRENT_TIMESTAMP,
                         "UsuarioActualizacion" = :usuario
-                    WHERE "IdRQOperaciones" = :id_rq;
+                    WHERE "IdRQOperaciones" = :id_rq
+                      AND "EstadoRQ" <> 'CANCELADO' AND "Activo" = true;
                     """
                 ),
                 {
@@ -1194,6 +1221,7 @@ def listar_rq_recibidas_seleccion(
             "Abiertos": sum(1 for item in data if item["EstadoBandeja"] == "ABIERTO"),
             "EnProceso": sum(1 for item in data if item["EstadoBandeja"] == "EN_PROCESO"),
             "Cerrados": sum(1 for item in data if item["EstadoBandeja"] == "CERRADO"),
+            "Cancelados": sum(1 for item in data if item["EstadoBandeja"] == "CANCELADO"),
         },
         "data": data,
     }
@@ -1246,7 +1274,7 @@ def actualizar_tipificacion_rq(
     )
     db.commit()
 
-    row = _validar_rq(db, id_rq_operaciones)
+    row = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {
         "success": True,
         "message": "Tipificación de Selección actualizada correctamente.",
@@ -1534,7 +1562,7 @@ def vincular_candidato_rq(
     )
     db.commit()
 
-    row = _validar_rq(db, id_rq_operaciones)
+    row = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {
         "success": True,
         "message": "Candidato asociado a la RQ sin cambiar su estado de Selección.",
@@ -1725,7 +1753,7 @@ def avanzar_candidato_rq_a_contratacion(
     )
     db.commit()
 
-    rq_actualizada = _validar_rq(db, id_rq_operaciones)
+    rq_actualizada = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {
         "success": True,
         "message": "Candidato enviado a Contratación (estado 24) desde la RQ.",
@@ -1770,7 +1798,7 @@ def inactivar_candidato_rq(
         raise HTTPException(status_code=404, detail="No existe una vinculación activa de ese candidato con la RQ.")
 
     db.commit()
-    row = _validar_rq(db, id_rq_operaciones)
+    row = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {
         "success": True,
         "message": "Candidato inactivado de la RQ sin eliminar su trazabilidad.",
@@ -1838,7 +1866,7 @@ def sincronizar_estado_rq(
     )
     db.commit()
 
-    row = _validar_rq(db, id_rq_operaciones)
+    row = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {
         "success": True,
         "message": "Estado de la RQ sincronizado con su cobertura real.",
@@ -1967,6 +1995,7 @@ def exportar_excel_contratados_rq_seleccion(
                 LIMIT 1
             ) hc ON true
             WHERE COALESCE(rq."Activo", true) = true
+              AND rq."EstadoRQ" <> 'CANCELADO'
               AND rp."IdEstadoProceso" = 25
               AND hc."FechaContratacion" >= :fecha_inicio
               AND hc."FechaContratacion" < (:fecha_fin + INTERVAL '1 day')
@@ -2086,6 +2115,7 @@ def exportar_excel_rq_seleccion(
             CONSULTA_BASE_RQ_SELECCION
             + """
             WHERE COALESCE(rq."Activo", true) = true
+              AND rq."EstadoRQ" <> 'CANCELADO'
               AND COALESCE(rq."EnviadoSeleccion", false) = true
               AND rq."FechaEnvioSeleccion" IS NOT NULL
               AND NULLIF(TRIM(COALESCE(rq."TipoRQ", '')), '') IS NOT NULL
@@ -2371,6 +2401,7 @@ def indicadores_cobertura_rq_seleccion(
     """
     rows = db.execute(text(CONSULTA_BASE_RQ_SELECCION + """
         WHERE COALESCE(rq."Activo", true) = true
+              AND rq."EstadoRQ" <> 'CANCELADO'
           AND COALESCE(rq."EnviadoSeleccion", false) = true
           AND rq."FechaEnvioSeleccion" IS NOT NULL
           AND NULLIF(TRIM(COALESCE(rq."TipoRQ", '')), '') IS NOT NULL
@@ -2390,7 +2421,7 @@ def obtener_detalle_rq_seleccion(
     db: Session = Depends(get_db),
     current=Depends(require_seleccion_rq),
 ):
-    row = _validar_rq(db, id_rq_operaciones)
+    row = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {
         "success": True,
         "message": "Detalle de RQ consultado correctamente.",

@@ -41,7 +41,7 @@ class DevolverRetiroNominaRequest(BaseModel):
 
 
 FILTRO_NOMINA_SQL = """
-(
+UPPER(COALESCE(rl."EstadoCasoRRLL", '')) <> 'CANCELADO' AND (
     rp."IdEstadoProceso" IN (30, 32, 35)
     OR UPPER(COALESCE(rl."EstadoCasoRRLL", '')) IN ('ABIERTO', 'ENVIADO_NOMINA', 'CERRADO')
 )
@@ -279,6 +279,10 @@ def listar_retiros_nomina(db: Session = Depends(get_db)):
                 rl."FechaEnvioNomina",
                 rl."FechaPagoLiquidacion",
                 rl."EstadoCasoRRLL",
+                rl."FechaCreacion", rl."FechaCancelacion", rl."MotivoCancelacion", rl."UsuarioCancelacion",
+                rl."IdUsuarioCancelacion", rl."NombreUsuarioCancelacion",
+                rq_hist."IdRQOperaciones", rq_hist."ConsecutivoRQ",
+                pso."IdPazYSalvo",
 
                 -- Último día laborado hasta creación del Paz y Salvo.
                 -- Esta medición se conserva en días calendario.
@@ -334,6 +338,7 @@ def listar_retiros_nomina(db: Session = Depends(get_db)):
                 rl."FechaObservacionNomina",
 
                 CASE
+                    WHEN rl."EstadoCasoRRLL" = 'CANCELADO' THEN false
                     WHEN rp."IdEstadoProceso" = 32
                       OR UPPER(
                             TRIM(
@@ -358,13 +363,21 @@ def listar_retiros_nomina(db: Session = Depends(get_db)):
             -- existen varios registros asociados.
             LEFT JOIN LATERAL (
                 SELECT
-                    pso_ultimo."FechaCreacion"
+                    pso_ultimo."FechaCreacion", pso_ultimo."IdPazYSalvo"
                 FROM public."PazYSalvoOperaciones" pso_ultimo
                 WHERE pso_ultimo."IdRetiroLaboral" = rl."IdRetiroLaboral"
                 ORDER BY
                     pso_ultimo."FechaCreacion" DESC NULLS LAST
                 LIMIT 1
             ) pso ON true
+            LEFT JOIN LATERAL (
+                SELECT rq."IdRQOperaciones", rq."ConsecutivoRQ"
+                FROM public."RQOperaciones" rq
+                WHERE rq."IdRetiroLaboral" = rl."IdRetiroLaboral"
+                  AND rq."EstadoRQ" = 'CANCELADO'
+                ORDER BY rq."IdRQOperaciones" DESC
+                LIMIT 1
+            ) rq_hist ON rl."EstadoCasoRRLL" = 'CANCELADO'
 
             LEFT JOIN public."Cliente" c
                 ON c."IdCliente" = rl."IdCliente"
@@ -378,7 +391,7 @@ def listar_retiros_nomina(db: Session = Depends(get_db)):
             LEFT JOIN public."TipificacionRetiro" tr
                 ON tr."IdTipificacionRetiro" = rl."IdTipificacionRetiro"
 
-            WHERE {FILTRO_NOMINA_SQL}
+            WHERE ({FILTRO_NOMINA_SQL}) OR rl."EstadoCasoRRLL" = 'CANCELADO'
 
             ORDER BY
                 CASE
@@ -427,7 +440,8 @@ def guardar_observacion_nomina(
             FROM public."RetiroLaboral" rl
             INNER JOIN public."RegistroPersonal" rp
                 ON rp."IdRegistroPersonal" = rl."IdRegistroPersonal"
-            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral;
+            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral
+            FOR UPDATE OF rl, rp;
         """)
 
         retiro = db.execute(
@@ -439,8 +453,10 @@ def guardar_observacion_nomina(
             raise HTTPException(status_code=404, detail="Retiro laboral no encontrado.")
 
         estado_caso = str(retiro["EstadoCasoRRLL"] or "").upper()
+        if estado_caso == "CANCELADO":
+            raise HTTPException(status_code=409, detail="El retiro cancelado es de solo consulta.")
 
-        if int(retiro["IdEstadoProceso"] or 0) not in (32, 35) and estado_caso not in ("ENVIADO_NOMINA", "CERRADO"):
+        if estado_caso not in ("ENVIADO_NOMINA", "CERRADO"):
             raise HTTPException(
                 status_code=400,
                 detail="Solo se puede registrar observación de nómina en retiros enviados a nómina o retirados."
@@ -900,8 +916,10 @@ def finalizar_retiro_nomina(
             raise HTTPException(status_code=404, detail="Retiro laboral no encontrado.")
 
         estado_caso = str(retiro["EstadoCasoRRLL"] or "").upper()
+        if estado_caso == "CANCELADO":
+            raise HTTPException(status_code=409, detail="El retiro cancelado es de solo consulta.")
 
-        if int(retiro["IdEstadoProceso"] or 0) != 32 and estado_caso != "ENVIADO_NOMINA":
+        if estado_caso != "ENVIADO_NOMINA":
             raise HTTPException(
                 status_code=400,
                 detail="Solo se pueden finalizar retiros enviados a nómina."
@@ -1242,7 +1260,8 @@ def devolver_retiro_rrll(
             FROM public."RetiroLaboral" rl
             INNER JOIN public."RegistroPersonal" rp
                 ON rp."IdRegistroPersonal" = rl."IdRegistroPersonal"
-            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral;
+            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral
+            FOR UPDATE OF rl, rp;
         """)
 
         retiro = db.execute(
@@ -1257,11 +1276,10 @@ def devolver_retiro_rrll(
             )
 
         estado_caso = str(retiro["EstadoCasoRRLL"] or "").strip().upper()
+        if estado_caso == "CANCELADO":
+            raise HTTPException(status_code=409, detail="El retiro cancelado es de solo consulta.")
 
-        if (
-            int(retiro["IdEstadoProceso"] or 0) != 32
-            and estado_caso != "ENVIADO_NOMINA"
-        ):
+        if estado_caso != "ENVIADO_NOMINA":
             raise HTTPException(
                 status_code=400,
                 detail="Solo se pueden devolver retiros enviados a nómina.",
@@ -1608,7 +1626,8 @@ async def subir_adjunto_nomina_retiro(
             FROM public."RetiroLaboral" rl
             INNER JOIN public."RegistroPersonal" rp
                 ON rp."IdRegistroPersonal" = rl."IdRegistroPersonal"
-            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral;
+            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral
+            FOR UPDATE OF rl, rp;
         """)
 
         retiro = db.execute(
@@ -1620,8 +1639,10 @@ async def subir_adjunto_nomina_retiro(
             raise HTTPException(status_code=404, detail="Retiro laboral no encontrado.")
 
         estado_caso = str(retiro["EstadoCasoRRLL"] or "").upper()
+        if estado_caso == "CANCELADO":
+            raise HTTPException(status_code=409, detail="El retiro cancelado es de solo consulta.")
 
-        if int(retiro["IdEstadoProceso"] or 0) not in (32, 35) and estado_caso not in ("ENVIADO_NOMINA", "CERRADO"):
+        if estado_caso not in ("ENVIADO_NOMINA", "CERRADO"):
             raise HTTPException(
                 status_code=400,
                 detail="Solo se pueden adjuntar documentos de nómina a retiros enviados a nómina o retirados."

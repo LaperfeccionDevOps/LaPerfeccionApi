@@ -20,6 +20,18 @@ BASE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def obtener_datos_trabajador(db: Session, id_retiro_laboral: int):
+    # Bloquear la emisión de documentos de un retiro cancelado antes de cualquier efecto externo.
+    estado = db.execute(text("""
+        SELECT "EstadoCasoRRLL"
+        FROM public."RetiroLaboral"
+        WHERE "IdRetiroLaboral" = :id_retiro_laboral
+        FOR UPDATE
+    """), {"id_retiro_laboral": id_retiro_laboral}).scalar_one_or_none()
+    if estado is None:
+        raise HTTPException(status_code=404, detail="Retiro laboral no encontrado.")
+    if str(estado).strip().upper() == "CANCELADO":
+        raise HTTPException(status_code=409, detail="El retiro está cancelado. No se permite generar ni enviar comunicaciones de retiro.")
+
     row = db.execute(text("""
         SELECT
             rl."IdRetiroLaboral",
