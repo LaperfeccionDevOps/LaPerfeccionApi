@@ -1699,6 +1699,40 @@ def listar_tipos_evento(
     )
 
 
+@router.get("/reprogramaciones/consulta")
+def consultar_reprogramaciones(
+    busqueda: str,
+    pagina: int = 1,
+    db: Session = Depends(get_db),
+    current=Depends(require_gestion_agenda_rrll),
+):
+    termino = " ".join(busqueda.split())
+    if not 2 <= len(termino) <= 150 or not 1 <= pagina <= 10000:
+        raise HTTPException(status_code=400, detail="Ingrese una búsqueda válida.")
+    patron = "%" + termino.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+    filas = db.execute(text("""
+        SELECT h."IdHistorialAgendaProcesoDisciplinario",
+               h."IdProcesoDisciplinario", h."FechaEventoAnterior",
+               h."HoraInicioAnterior", h."HoraFinAnterior",
+               h."FechaEventoNueva", h."HoraInicioNueva", h."HoraFinNueva",
+               h."EstadoAnterior", h."EstadoNuevo", h."Motivo",
+               h."UsuarioMovimiento", h."FechaMovimiento",
+               rp."NumeroIdentificacion",
+               CONCAT_WS(' ', rp."Nombres", rp."Apellidos") AS "NombreCompleto",
+               ag."FechaCreacion" AS "FechaCreacionAgenda"
+        FROM public."HistorialAgendaProcesoDisciplinario" h
+        JOIN public."RegistroPersonal" rp ON rp."IdRegistroPersonal" = h."IdRegistroPersonal"
+        LEFT JOIN public."AgendaProcesoDisciplinario" ag
+          ON ag."IdAgendaProcesoDisciplinario" = h."IdAgendaProcesoDisciplinario"
+        WHERE h."TipoMovimiento" = 'REPROGRAMACION'
+          AND (CAST(rp."NumeroIdentificacion" AS TEXT) = :termino
+            OR REGEXP_REPLACE(TRIM(CONCAT_WS(' ', rp."Nombres", rp."Apellidos")), '[[:space:]]+', ' ', 'g') ILIKE :patron ESCAPE '!')
+        ORDER BY h."FechaMovimiento" DESC, h."IdHistorialAgendaProcesoDisciplinario" DESC
+        LIMIT 21 OFFSET :desplazamiento
+    """), {"termino": termino, "patron": patron, "desplazamiento": (pagina - 1) * 20}).mappings().all()
+    return {"registros": [dict(fila) for fila in filas[:20]], "hayMas": len(filas) > 20}
+
+
 @router.get("/configuracion-citacion")
 def obtener_configuracion_citacion():
     fecha_servidor = (
