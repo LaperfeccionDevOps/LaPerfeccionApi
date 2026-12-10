@@ -1073,7 +1073,7 @@ def exportar_excel_retiros(
 
 # ============================================================
 # EXCEL DE PROCESOS DISCIPLINARIOS
-# Una fila = un expediente disciplinario
+# Una fila = una cita activa o un expediente sin agenda activa
 # ============================================================
 
 def _valor_fila(fila, candidatos, default=None):
@@ -1227,9 +1227,9 @@ def exportar_excel_procesos_disciplinarios(
     Genera el Excel de Procesos Disciplinarios para RRLL.
 
     Regla principal:
-        1 fila = 1 expediente disciplinario.
+        1 fila = 1 cita activa o 1 expediente sin agenda activa.
 
-    El filtro se realiza por la fecha de creación del expediente.
+    El filtro usa la fecha actual de agenda o, si no hay citas activas, la creación del expediente.
 
     Los campos que todavía no existan en el flujo se entregan vacíos;
     el reporte no inventa información ni modifica la base de datos.
@@ -1260,6 +1260,7 @@ def exportar_excel_procesos_disciplinarios(
         consulta_procesos = text("""
             SELECT
                 p."IdProcesoDisciplinario" AS id_proceso_disciplinario,
+                ag."IdAgendaProcesoDisciplinario" AS id_agenda,
                 p."IdRegistroPersonal" AS id_registro_personal,
                 p."EstadoProceso" AS estado_proceso,
                 p."FechaCreacion" AS fecha_creacion_proceso,
@@ -1269,12 +1270,14 @@ def exportar_excel_procesos_disciplinarios(
             FROM public."ProcesoDisciplinario" p
             INNER JOIN public."RegistroPersonal" rp
                 ON rp."IdRegistroPersonal" = p."IdRegistroPersonal"
-            WHERE p."FechaCreacion"::date
-                  BETWEEN CAST(:fecha_inicio AS date)
-                      AND CAST(:fecha_fin AS date)
+            LEFT JOIN public."AgendaProcesoDisciplinario" ag
+                ON ag."IdProcesoDisciplinario" = p."IdProcesoDisciplinario"
+                AND ag."Activo" = TRUE
+            WHERE (ag."FechaEvento" BETWEEN CAST(:fecha_inicio AS date) AND CAST(:fecha_fin AS date))
+               OR (ag."IdAgendaProcesoDisciplinario" IS NULL
+                   AND p."FechaCreacion"::date BETWEEN CAST(:fecha_inicio AS date) AND CAST(:fecha_fin AS date))
             ORDER BY
-                p."FechaCreacion" ASC,
-                p."IdProcesoDisciplinario" ASC
+                COALESCE(ag."FechaEvento", p."FechaCreacion"::date), ag."HoraInicio", p."IdProcesoDisciplinario", ag."IdAgendaProcesoDisciplinario"
         """)
 
         procesos = db.execute(
@@ -1341,21 +1344,29 @@ def exportar_excel_procesos_disciplinarios(
             ],
         )
 
-        agendas = _obtener_ultimos_registros_por_proceso(
-            db=db,
-            nombre_tabla="AgendaProcesoDisciplinario",
-            ids_proceso=ids_proceso,
-            candidatos_fk=[
-                "IdProcesoDisciplinario",
-                "IdProceso",
-            ],
-            candidatos_orden=[
-                "FechaActualizacion",
-                "FechaCreacion",
-                "IdAgendaProcesoDisciplinario",
-                "IdAgenda",
-            ],
-        )
+        ids_agenda = [row["id_agenda"] for row in procesos if row["id_agenda"] is not None]
+        agendas, historiales, documentos = {}, {}, {}
+        if ids_agenda:
+            for fila in db.execute(text('''
+                SELECT * FROM public."AgendaProcesoDisciplinario"
+                WHERE "IdAgendaProcesoDisciplinario" = ANY(:ids)
+            '''), {"ids": ids_agenda}).mappings():
+                agendas[fila["IdAgendaProcesoDisciplinario"]] = dict(fila)
+            for fila in db.execute(text('''
+                SELECT * FROM public."HistorialAgendaProcesoDisciplinario"
+                WHERE "IdAgendaProcesoDisciplinario" = ANY(:ids)
+                ORDER BY "FechaMovimiento", "IdHistorialAgendaProcesoDisciplinario"
+            '''), {"ids": ids_agenda}).mappings():
+                historiales.setdefault(fila["IdAgendaProcesoDisciplinario"], []).append(dict(fila))
+        if ids_proceso:
+            for fila in db.execute(text('''
+                SELECT "IdProcesoDisciplinario", "TipoDocumento", MIN("FechaCreacion") AS fecha
+                FROM public."DocumentoProcesoDisciplinario"
+                WHERE "IdProcesoDisciplinario" = ANY(:ids)
+                  AND "TipoDocumento" IN ('CARTA_DESCARGOS_GENERADA', 'CARTA_DESCARGOS_FIRMADA', 'DOCUMENTO_CIERRE_DISCIPLINARIO')
+                GROUP BY "IdProcesoDisciplinario", "TipoDocumento"
+            '''), {"ids": ids_proceso}).mappings():
+                documentos.setdefault(fila["IdProcesoDisciplinario"], {})[fila["TipoDocumento"]] = fila["fecha"]
 
         # =====================================================
         # 3. ARMAR FILAS DEL REPORTE
@@ -1371,7 +1382,24 @@ def exportar_excel_procesos_disciplinarios(
             citacion = citaciones.get(id_proceso, {})
             descargo = descargos.get(id_proceso, {})
             cierre = cierres.get(id_proceso, {})
-            agenda = agendas.get(id_proceso, {})
+            agenda = agendas.get(proceso["id_agenda"], {})
+            historial = historiales.get(proceso["id_agenda"], [])
+            reprogramaciones = [h for h in historial if h["TipoMovimiento"] == "REPROGRAMACION"]
+            cancelaciones = [h for h in historial if h["TipoMovimiento"] == "CANCELACION"]
+            docs = documentos.get(id_proceso, {})
+            ultima_reprogramacion = reprogramaciones[-1] if reprogramaciones else {}
+            ultima_cancelacion = cancelaciones[-1] if cancelaciones else {}
+
+            def formato(valor, patron):
+                return valor.strftime(patron) if hasattr(valor, "strftime") else str(valor or "")
+
+            def detalle_movimientos(movimientos):
+                return "\n".join(
+                    f'{formato(h["FechaMovimiento"], "%d/%m/%Y %H:%M")} | {h["UsuarioMovimiento"] or ""} | '
+                    f'{formato(h["FechaEventoAnterior"], "%d/%m/%Y")} {formato(h["HoraInicioAnterior"], "%H:%M")}–{formato(h["HoraFinAnterior"], "%H:%M")} → '
+                    f'{formato(h["FechaEventoNueva"], "%d/%m/%Y")} {formato(h["HoraInicioNueva"], "%H:%M")}–{formato(h["HoraFinNueva"], "%H:%M")} | {h["Motivo"] or ""}'
+                    for h in movimientos
+                )
 
             fuentes = [
                 cierre,
@@ -1394,7 +1422,7 @@ def exportar_excel_procesos_disciplinarios(
 
             novedad = _formatear_novedad_disciplinaria(
                 _primer_valor(
-                    [citacion, descargo],
+                    [citacion, descargo, agenda],
                     [
                         "MotivoCitacion",
                         "Motivo",
@@ -1515,18 +1543,19 @@ def exportar_excel_procesos_disciplinarios(
                 "",
             )
 
-            if not presentacion:
+            if isinstance(presentacion, bool):
+                presentacion = "SÍ" if presentacion else "NO"
+            if presentacion in (None, ""):
                 estado_agenda_normalizado = str(
                     estado_agenda or ""
                 ).strip().upper()
 
                 if estado_agenda_normalizado == "ATENDIDO":
                     presentacion = "SÍ"
-                elif estado_agenda_normalizado == "CANCELADO":
-                    presentacion = "NO"
+
 
             sede = _primer_valor(
-                [citacion],
+                [citacion, agenda],
                 [
                     "Cliente",
                     "Sede",
@@ -1543,16 +1572,6 @@ def exportar_excel_procesos_disciplinarios(
                 "",
             )
 
-            fecha_entrega_carta = _primer_valor(
-                [cierre, descargo],
-                [
-                    "FechaEntregaCarta",
-                    "FechaCarta",
-                    "FechaNotificacionCarta",
-                ],
-                "",
-            )
-
             fecha_agenda = _primer_valor(
                 [agenda],
                 [
@@ -1564,7 +1583,7 @@ def exportar_excel_procesos_disciplinarios(
             )
 
             informacion = _primer_valor(
-                [citacion, descargo],
+                [citacion, descargo, agenda],
                 [
                     "RelatoHechos",
                     "Informacion",
@@ -1619,13 +1638,28 @@ def exportar_excel_procesos_disciplinarios(
                     presentacion,
                     sede,
                     fecha_citacion,
-                    fecha_entrega_carta,
+                    docs.get("CARTA_DESCARGOS_GENERADA"),
                     fecha_agenda,
                     informacion,
                     observacion,
-                    estado_agenda,
+                    estado_agenda if agenda else "SIN AGENDA ACTIVA",
                     modalidad,
                     verificacion,
+                    docs.get("CARTA_DESCARGOS_FIRMADA"),
+                    docs.get("DOCUMENTO_CIERRE_DISCIPLINARIO"),
+                    _valor_fila(citacion, ["FechaCreacion"]),
+                    agenda.get("HoraInicio"), agenda.get("HoraFin"),
+                    len(reprogramaciones),
+                    detalle_movimientos(reprogramaciones),
+                    detalle_movimientos(cancelaciones),
+                    id_proceso, proceso["id_agenda"], proceso["estado_proceso"],
+                    proceso["fecha_creacion_proceso"],
+                    ultima_reprogramacion.get("FechaMovimiento"),
+                    ultima_reprogramacion.get("UsuarioMovimiento"),
+                    ultima_reprogramacion.get("Motivo"),
+                    ultima_cancelacion.get("FechaMovimiento"),
+                    ultima_cancelacion.get("UsuarioMovimiento"),
+                    ultima_cancelacion.get("Motivo"),
                 ]
             )
 
@@ -1684,7 +1718,7 @@ def exportar_excel_procesos_disciplinarios(
         # 5. TÍTULO Y PERIODO
         # =====================================================
 
-        ws.merge_cells("A1:U1")
+        ws.merge_cells("A1:AM1")
         ws["A1"] = (
             "REPORTE RRLL - PROCESOS DISCIPLINARIOS"
         )
@@ -1699,9 +1733,11 @@ def exportar_excel_procesos_disciplinarios(
         )
 
         ws["A2"] = "Fecha inicio"
-        ws["B2"] = fecha_inicio
+        ws["B2"] = fecha_inicio_dt
+        ws["B2"].number_format = "dd/mm/yyyy"
         ws["A3"] = "Fecha fin"
-        ws["B3"] = fecha_fin
+        ws["B3"] = fecha_fin_dt
+        ws["B3"].number_format = "dd/mm/yyyy"
 
         ws["A2"].font = Font(bold=True)
         ws["A3"].font = Font(bold=True)
@@ -1724,14 +1760,26 @@ def exportar_excel_procesos_disciplinarios(
             "ÚLTIMO DÍA LABORADO",
             "PRESENTACIÓN",
             "SEDE",
-            "FECHA CITACIÓN",
-            "FECHA ENTREGA CARTA",
-            "FECHA AGENDA",
+            "FECHA CITACIÓN REGISTRADA",
+            "FECHA GENERACIÓN ACTA DE DESCARGOS",
+            "FECHA AGENDA ACTUAL",
             "INFORMACIÓN",
             "OBSERVACIÓN",
-            "AGENDADOS",
+            "ESTADO AGENDA",
             "MODALIDAD",
             "VERIFICACIÓN",
+            "FECHA CARGA ACTA FIRMADA",
+            "FECHA CARGA DECISIÓN FINAL",
+            "FECHA REGISTRO CITACIÓN",
+            "HORA INICIO ACTUAL", "HORA FIN ACTUAL",
+            "CANTIDAD REPROGRAMACIONES",
+            "HISTORIAL REPROGRAMACIONES (FECHAS, HORAS, USUARIO Y MOTIVO)",
+            "HISTORIAL CANCELACIONES (FECHAS, HORAS, USUARIO Y MOTIVO)",
+            "ID EXPEDIENTE", "ID CITA", "ESTADO PROCESO",
+            "FECHA CREACIÓN EXPEDIENTE",
+            "FECHA ÚLTIMA REPROGRAMACIÓN", "USUARIO ÚLTIMA REPROGRAMACIÓN", "MOTIVO ÚLTIMA REPROGRAMACIÓN",
+            "FECHA ÚLTIMA CANCELACIÓN", "USUARIO ÚLTIMA CANCELACIÓN", "MOTIVO ÚLTIMA CANCELACIÓN",
+
         ]
 
         header_row = 5
@@ -1754,7 +1802,7 @@ def exportar_excel_procesos_disciplinarios(
         # =====================================================
 
         for fila in filas_excel:
-            ws.append(fila)
+            ws.append([valor.replace(tzinfo=None) if isinstance(valor, datetime) else valor for valor in fila])
 
         fila_datos_inicio = header_row + 1
         fila_datos_fin = (
@@ -1789,6 +1837,7 @@ def exportar_excel_procesos_disciplinarios(
                 14,  # Fecha citación
                 15,  # Fecha entrega carta
                 16,  # Fecha agenda
+                22, 23, 24, 33,
             ]:
                 cell = ws.cell(
                     row=row_num,
@@ -1801,7 +1850,14 @@ def exportar_excel_procesos_disciplinarios(
                     cell.value = fecha
                     cell.number_format = "DD/MM/YYYY"
 
-            ws.row_dimensions[row_num].height = 34
+            for col_num in (34, 37):
+                ws.cell(row_num, col_num).number_format = "dd/mm/yyyy hh:mm"
+            for col_num in (25, 26):
+                ws.cell(row_num, col_num).number_format = "hh:mm"
+            for cell in ws[row_num]:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+            ws.row_dimensions[row_num].height = min(409, max(34, 45 * max(1, str(ws.cell(row_num, 28).value or "").count("\n") + 1, str(ws.cell(row_num, 29).value or "").count("\n") + 1)))
 
         # =====================================================
         # 8. FILTROS Y PANELES
@@ -1813,10 +1869,10 @@ def exportar_excel_procesos_disciplinarios(
         )
 
         ws.auto_filter.ref = (
-            f"A{header_row}:U{ultima_fila_filtro}"
+            f"A{header_row}:AM{ultima_fila_filtro}"
         )
 
-        ws.freeze_panes = "A6"
+        ws.freeze_panes = "C6"
 
         # =====================================================
         # 9. ANCHOS
@@ -1843,134 +1899,13 @@ def exportar_excel_procesos_disciplinarios(
             "R": 45,
             "S": 20,
             "T": 18,
-            "U": 22,
+            "U": 22, "V": 24, "W": 24, "X": 24, "Y": 18, "Z": 18, "AA": 20, "AB": 85, "AC": 85, "AD": 16, "AE": 16, "AF": 24,
+            "AG": 24, "AH": 25, "AI": 25, "AJ": 55,
+            "AK": 25, "AL": 25, "AM": 55,
         }
 
         for col, ancho in anchos.items():
             ws.column_dimensions[col].width = ancho
-
-        # =====================================================
-        # 10. HOJA RESUMEN
-        # =====================================================
-
-        ws_resumen = wb.create_sheet(
-            title="Resumen"
-        )
-
-        ws_resumen.merge_cells("A1:F1")
-        ws_resumen["A1"] = (
-            "RESUMEN - PROCESOS DISCIPLINARIOS"
-        )
-        ws_resumen["A1"].font = Font(
-            bold=True,
-            size=14,
-        )
-        ws_resumen["A1"].fill = fill_title
-        ws_resumen["A1"].alignment = Alignment(
-            horizontal="center",
-            vertical="center",
-        )
-
-        ws_resumen["A2"] = (
-            f"Periodo analizado: "
-            f"{fecha_inicio} a {fecha_fin}"
-        )
-        ws_resumen["A2"].font = Font(
-            italic=True,
-            size=10,
-        )
-
-        modalidades_counter = Counter(
-            str(fila[19] or "SIN MODALIDAD").strip()
-            for fila in filas_excel
-        )
-
-        medidas_counter = Counter(
-            str(fila[6] or "SIN MEDIDA").strip()
-            for fila in filas_excel
-        )
-
-        estados_agenda_counter = Counter(
-            str(fila[18] or "SIN ESTADO").strip()
-            for fila in filas_excel
-        )
-
-        metricas = [
-            (
-                "Total expedientes",
-                len(filas_excel),
-            ),
-            (
-                "Presenciales",
-                modalidades_counter.get(
-                    "PRESENCIAL",
-                    0,
-                ),
-            ),
-            (
-                "Virtuales",
-                modalidades_counter.get(
-                    "VIRTUAL",
-                    0,
-                ),
-            ),
-            (
-                "Atendidos",
-                estados_agenda_counter.get(
-                    "ATENDIDO",
-                    0,
-                ),
-            ),
-            (
-                "Con medida registrada",
-                sum(
-                    cantidad
-                    for medida, cantidad
-                    in medidas_counter.items()
-                    if medida != "SIN MEDIDA"
-                ),
-            ),
-        ]
-
-        ws_resumen["A4"] = "INDICADOR"
-        ws_resumen["B4"] = "VALOR"
-
-        for cell in [
-            ws_resumen["A4"],
-            ws_resumen["B4"],
-        ]:
-            style_header_disciplinario(cell)
-
-        fila_metrica = 5
-
-        for etiqueta, valor in metricas:
-            ws_resumen[
-                f"A{fila_metrica}"
-            ] = etiqueta
-            ws_resumen[
-                f"B{fila_metrica}"
-            ] = valor
-
-            ws_resumen[
-                f"A{fila_metrica}"
-            ].fill = fill_metric
-
-            ws_resumen[
-                f"A{fila_metrica}"
-            ].font = Font(bold=True)
-
-            ws_resumen[
-                f"A{fila_metrica}"
-            ].border = border_tabla
-
-            ws_resumen[
-                f"B{fila_metrica}"
-            ].border = border_tabla
-
-            fila_metrica += 1
-
-        ws_resumen.column_dimensions["A"].width = 36
-        ws_resumen.column_dimensions["B"].width = 18
 
         # =====================================================
         # 11. GENERAR ARCHIVO
