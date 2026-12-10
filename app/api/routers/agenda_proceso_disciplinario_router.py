@@ -1167,6 +1167,7 @@ def obtener_solicitud_viernes_aprobada_o_error(
     id_proceso_disciplinario: int,
     fecha_evento: date,
     bloquear_registro: bool = False,
+    permitir_sin_autorizacion: bool = False,
 ) -> SolicitudAutorizacionAgendaDisciplinaria | None:
     if fecha_evento.weekday() != 4:
         return None
@@ -1183,6 +1184,9 @@ def obtener_solicitud_viernes_aprobada_o_error(
 
     if solicitud:
         return solicitud
+
+    if permitir_sin_autorizacion:
+        return None
 
     raise HTTPException(
         status_code=409,
@@ -1515,6 +1519,7 @@ def validar_programacion_citacion(
     id_proceso_disciplinario: int,
     id_agenda_excluir: int | None = None,
     bloquear_autorizacion: bool = False,
+    permitir_sin_autorizacion: bool = False,
 ) -> SolicitudAutorizacionAgendaDisciplinaria | None:
     solicitud_viernes = (
         obtener_solicitud_viernes_aprobada_o_error(
@@ -1529,6 +1534,7 @@ def validar_programacion_citacion(
             bloquear_registro=(
                 bloquear_autorizacion
             ),
+            permitir_sin_autorizacion=permitir_sin_autorizacion,
         )
     )
 
@@ -1536,6 +1542,7 @@ def validar_programacion_citacion(
         fecha_evento,
         permitir_viernes=(
             solicitud_viernes is not None
+            or permitir_sin_autorizacion
         ),
     )
 
@@ -1881,6 +1888,7 @@ def obtener_horarios_disponibles(
     id_proceso_disciplinario: int | None = None,
     es_reprogramacion: bool = False,
     db: Session = Depends(get_db),
+    current=Depends(get_current_user),
 ):
     fecha_servidor = (
         obtener_fecha_actual_colombia()
@@ -1935,6 +1943,10 @@ def obtener_horarios_disponibles(
             )
 
     es_viernes = fecha_evento.weekday() == 4
+    permitir_sin_autorizacion = es_reprogramacion and any(
+        str(rol).strip() == str(ROL_RELACIONES_LABORALES)
+        for rol in (current.get("roles_ids") or [])
+    )
 
     if es_viernes and (
         id_registro_personal is None
@@ -1974,6 +1986,7 @@ def obtener_horarios_disponibles(
                     id_proceso_disciplinario
                 ),
                 fecha_evento=fecha_evento,
+                permitir_sin_autorizacion=permitir_sin_autorizacion,
             )
         )
 
@@ -2049,9 +2062,11 @@ def obtener_horarios_disponibles(
         "requiereAutorizacionRRLL": (
             es_viernes
             and solicitud_viernes_aprobada is None
+            and not permitir_sin_autorizacion
         ),
         "viernesAprobadoRRLL": (
             solicitud_viernes_aprobada is not None
+            or (es_viernes and permitir_sin_autorizacion)
         ),
         "bloqueadoDiaCompletoRRLL": (
             bloqueo_dia_completo_rrll is not None
@@ -3205,6 +3220,10 @@ def reprogramar_evento_agenda(
             ),
             id_agenda_excluir=id_agenda,
             bloquear_autorizacion=True,
+            permitir_sin_autorizacion=any(
+                str(rol).strip() == str(ROL_RELACIONES_LABORALES)
+                for rol in (current.get("roles_ids") or [])
+            ),
         )
     )
 
