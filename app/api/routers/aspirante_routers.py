@@ -787,6 +787,13 @@ def asignar_empresa_contratante_aspirante(
             creada = True
             empresa_asignada = True
 
+        if empresa_asignada and numero_ciclo == 1 and tipo_vinculacion == "NUEVO" and estado_vinculacion == "EN_PROCESO":
+            # Importacion local: reutilizar la misma transaccion y protecciones de RQ.
+            from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+            _actualizar_logos_documentos_primer_ciclo(
+                db, id_registro, id_vinculacion, int(payload.IdEmpresaContratante)
+            )
+
         db.commit()
 
         return {

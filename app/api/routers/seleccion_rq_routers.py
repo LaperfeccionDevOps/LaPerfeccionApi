@@ -788,12 +788,30 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
     '''), params).first()
     if not permitido:
         return
+    # Asociar datos previos solo al primer ciclo NUEVO sin antecedentes.
+    # Los registros dependientes conservan sus identificadores originales.
+    for tabla in ("EntrevistaCandidato", "ExperienciaLaboral", "Referencia"):
+        db.execute(text(f'''
+            UPDATE public."{tabla}"
+            SET "IdVinculacionLaboral" = :ciclo
+            WHERE "IdRegistroPersonal" = :persona
+              AND "IdVinculacionLaboral" IS NULL
+        '''), params)
+    db.execute(text('''
+        UPDATE public."RelacionTipoDocumentacion" r
+        SET "IdVinculacionLaboral" = :ciclo
+        FROM public."Documentos" d
+        WHERE d."IdDocumento" = r."IdDocumento"
+          AND r."IdRegistroPersonal" = :persona
+          AND r."IdVinculacionLaboral" IS NULL
+          AND d."IdTipoDocumentacion" IN (67, 68, 73)
+    '''), params)
     docs = db.execute(text('''
         SELECT d."IdDocumento", d."IdTipoDocumentacion", d."DocumentoCargado"
         FROM public."RelacionTipoDocumentacion" r
         JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
         WHERE r."IdRegistroPersonal" = :persona AND r."IdVinculacionLaboral" = :ciclo
-          AND d."IdTipoDocumentacion" IN (67,68,73)
+          AND d."IdTipoDocumentacion" IN (67,68)
         ORDER BY d."IdDocumento" FOR UPDATE OF d
     '''), params).mappings().all()
     if not docs:
@@ -1064,43 +1082,6 @@ def _asegurar_vinculacion_inicial_rq(
         },
     ).scalar_one()
 
-    # Primer ingreso: conservar la gestion de Seleccion previa a la RQ.
-    # Solo se ejecuta al crear el ciclo 1 NUEVO, tras descartar antecedentes.
-    # No modifica contenido, fechas ni registros de otros ciclos.
-    parametros_ciclo = {
-        "id_registro": id_registro_personal,
-        "id_vinculacion": int(nuevo_ciclo),
-    }
-    db.execute(
-        text("""
-            UPDATE public."EntrevistaCandidato"
-            SET "IdVinculacionLaboral" = :id_vinculacion
-            WHERE "IdRegistroPersonal" = :id_registro
-              AND "IdVinculacionLaboral" IS NULL;
-        """),
-        parametros_ciclo,
-    )
-    db.execute(
-        text("""
-            UPDATE public."ExperienciaLaboral"
-            SET "IdVinculacionLaboral" = :id_vinculacion
-            WHERE "IdRegistroPersonal" = :id_registro
-              AND "IdVinculacionLaboral" IS NULL;
-        """),
-        parametros_ciclo,
-    )
-    db.execute(
-        text("""
-            UPDATE public."RelacionTipoDocumentacion" r
-            SET "IdVinculacionLaboral" = :id_vinculacion
-            FROM public."Documentos" d
-            WHERE d."IdDocumento" = r."IdDocumento"
-              AND r."IdRegistroPersonal" = :id_registro
-              AND r."IdVinculacionLaboral" IS NULL
-              AND d."IdTipoDocumentacion" IN (67, 68, 73);
-        """),
-        parametros_ciclo,
-    )
     _actualizar_logos_documentos_primer_ciclo(db, id_registro_personal, int(nuevo_ciclo), id_empresa)
     return {
         "accion": "CICLO_CREADO_DESDE_RQ",
