@@ -560,6 +560,50 @@ def obtener_registro_personal(
     return referencias
 
 
+@router.post("/aspirantes/{id_registro}/sincronizar-seleccion")
+def sincronizar_seleccion_aspirante(
+    id_registro: int,
+    db: Session = Depends(get_db),
+    current=Depends(require_roles_ids(
+        ROL_SUPER_ADMIN, ROL_SELECCION, ROL_TALENTO_HUMANO,
+        ROL_DESARROLLADOR, ROL_CONTRATACION,
+    )),
+):
+    """Regulariza el primer ingreso cuando la empresa fue asignada por SQL."""
+    try:
+        persona = db.execute(text("""
+            SELECT "IdEstadoProceso" FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :id FOR UPDATE
+        """), {"id": id_registro}).first()
+        if not persona:
+            raise HTTPException(404, "Aspirante no encontrado")
+        if persona[0] not in (18, 19, 20, 21, 22, 24, 26, 27, 28, 34):
+            return {"ok": True, "aplica": False}
+        ciclos = db.execute(text("""
+            SELECT "IdVinculacionLaboral", "IdEmpresaContratante",
+                   "NumeroCiclo", "TipoVinculacion", "EstadoVinculacion"
+            FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id FOR UPDATE
+        """), {"id": id_registro}).mappings().all()
+        if len(ciclos) != 1:
+            return {"ok": True, "aplica": False}
+        ciclo = ciclos[0]
+        if (ciclo["NumeroCiclo"] != 1 or ciclo["TipoVinculacion"] != "NUEVO"
+                or ciclo["EstadoVinculacion"] != "EN_PROCESO"
+                or ciclo["IdEmpresaContratante"] not in (1, 2)):
+            return {"ok": True, "aplica": False}
+        from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+        _actualizar_logos_documentos_primer_ciclo(
+            db, id_registro, int(ciclo["IdVinculacionLaboral"]),
+            int(ciclo["IdEmpresaContratante"]),
+        )
+        db.commit()
+        return {"ok": True}
+    except Exception:
+        db.rollback()
+        raise
+
+
 @router.post("/aspirantes/{id_registro}/empresa-contratante")
 def asignar_empresa_contratante_aspirante(
     id_registro: int,

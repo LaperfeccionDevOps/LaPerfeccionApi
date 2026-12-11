@@ -788,6 +788,17 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
     '''), params).first()
     if not permitido:
         return
+    duplicados = db.execute(text('''
+        SELECT d."IdTipoDocumentacion"
+        FROM public."RelacionTipoDocumentacion" r
+        JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
+        WHERE r."IdRegistroPersonal" = :persona
+          AND (r."IdVinculacionLaboral" IS NULL OR r."IdVinculacionLaboral" = :ciclo)
+          AND d."IdTipoDocumentacion" IN (67, 68, 73)
+        GROUP BY d."IdTipoDocumentacion" HAVING COUNT(*) > 1
+    '''), params).first()
+    if duplicados:
+        raise HTTPException(409, "Documentos de Seleccion duplicados; requiere revision.")
     # Asociar datos previos solo al primer ciclo NUEVO sin antecedentes.
     # Los registros dependientes conservan sus identificadores originales.
     for tabla in ("EntrevistaCandidato", "ExperienciaLaboral", "Referencia"):
@@ -811,7 +822,7 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
         FROM public."RelacionTipoDocumentacion" r
         JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
         WHERE r."IdRegistroPersonal" = :persona AND r."IdVinculacionLaboral" = :ciclo
-          AND d."IdTipoDocumentacion" IN (67,68)
+          AND d."IdTipoDocumentacion" IN (67,68,73)
         ORDER BY d."IdDocumento" FOR UPDATE OF d
     '''), params).mappings().all()
     if not docs:
@@ -842,8 +853,16 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                 raise ValueError("PDF cifrado o vacio")
             if any(f.get("/FT") == "/Sig" for f in (lector.get_fields() or {}).values()):
                 raise ValueError("PDF con firma digital; requiere tratamiento especial")
+            marca_empresa = (lector.metadata or {}).get("/ALPSeleccionEmpresa")
+            if marca_empresa == str(id_empresa):
+                continue
             if lector.attachments:
-                raise ValueError("PDF con adjuntos previos; requiere revision")
+                # Los PDF producidos por la version anterior ya tienen logo.
+                # No superponer otro ni modificar adjuntos desconocidos.
+                if (not marca_empresa and
+                        set(lector.attachments.keys()) == {"original_sin_modificar.pdf"}):
+                    continue
+                raise ValueError("PDF con adjuntos previos o empresa diferente; requiere revision")
             escritor = PdfWriter()
             for pagina in lector.pages:
                 anotaciones = pagina.get("/Annots")
@@ -890,6 +909,7 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                 lienzo.save()
                 capa.seek(0)
                 destino.merge_page(PdfReader(capa).pages[0])
+            escritor.add_metadata({"/ALPSeleccionEmpresa": str(id_empresa)})
             escritor.add_attachment("original_sin_modificar.pdf", original)
             salida = BytesIO()
             escritor.write(salida)
