@@ -10,6 +10,7 @@ import os
 from datetime import datetime, date, timezone, timedelta
 from html import escape as escape_html
 import re
+from time import perf_counter
 
 from infrastructure.db.deps import get_db
 
@@ -387,10 +388,7 @@ class DocumentoFactory:
 
         plantilla_html = leer_plantilla(tipo)
 
-        print(
-            f"Plantilla HTML leída para tipo '{tipo}':\n"
-            f"{plantilla_html[:200]}..."
-        )
+        print(f"[PDF] Plantilla leída: tipo={tipo}")
 
         return reemplazar_datos_plantilla(
             plantilla_html,
@@ -405,14 +403,7 @@ def reemplazar_datos_plantilla(
     tipo: str
 ) -> str:
 
-    print(
-        f"Reemplazando datos en la plantilla HTML con: {datos}"
-    )
-
-    print(
-        "VALOR DE FUNCIONES:",
-        datos.get("FUNCIONES")
-    )
+    print(f"[PDF] Reemplazando campos: tipo={tipo}, cantidad={len(datos)}")
 
     # Mantiene compatibilidad con el formato anterior,
     # donde los datos podían venir dentro de un único
@@ -498,10 +489,7 @@ async def html_to_pdf_base64(body):
         )
 
     try:
-        print(
-            "Generando PDF a partir del HTML:\n"
-            f"{html_content[:200]}..."
-        )
+        print(f"[PDF] Generando documento: caracteres HTML={len(html_content)}")
 
         wkhtmltopdf_path = (
             r"C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe"
@@ -545,12 +533,15 @@ async def html_to_pdf_base64(body):
                 "zoom": "0.97",
             })
 
+        inicio_conversion = perf_counter()
         pdf_bytes = pdfkit.from_string(
             html_content,
             False,
             configuration=config,
             options=options
         )
+
+        print(f"[PDF] Conversión completada: {perf_counter() - inicio_conversion:.2f} s, bytes={len(pdf_bytes)}")
 
         pdf_base64 = base64.b64encode(
             pdf_bytes
@@ -709,7 +700,7 @@ async def generar_documento_pdf_interno(
     else:
         # Se conserva la resolución estricta por ciclo o RQ activa.
         empresa = resolver_empresa_para_documento(db, body)
-        print("EMPRESA CONTRATANTE DOCUMENTO:", empresa)
+        print(f"[PDF] Empresa contratante: {empresa.get('Codigo') or 'SIN ASIGNAR'}")
         datos_documento = preparar_datos_empresa(body.datos, empresa)
         if empresa.get("SinAsignar") and body.tipo == "tratamiento_datos":
             datos_documento["EMPRESA_CODIGO"] = ""
@@ -755,10 +746,7 @@ async def generar_documento_pdf_interno(
                 html_modificado, fecha_guardado
             )
 
-    print(
-        "HTML modificado generado:\n"
-        f"{html_modificado[:200]}..."
-    )
+    print(f"[PDF] HTML preparado: tipo={body.tipo}, caracteres={len(html_modificado)}")
 
     # 4. Convertir el HTML final a PDF.
     html_request = {

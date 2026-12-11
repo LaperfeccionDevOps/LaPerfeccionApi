@@ -242,13 +242,7 @@
 
                 <br>
 
-                <span class="bold">
-                    EPS:
-                </span>
-
-                @EPS
-
-                <br><br>
+                <br>
 
                 <span class="bold">
                     Aspecto Personal:

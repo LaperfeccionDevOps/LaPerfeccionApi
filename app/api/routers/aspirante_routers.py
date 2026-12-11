@@ -1124,7 +1124,7 @@ def actualizar_estado_aspirante(
         # entrevista del ciclo actual. No se reutiliza una entrevista histórica.
         if nuevo_estado == 24:
             contexto_actual = db.execute(text("""
-                SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion"
+                SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion", "ContextoLaboralSeleccion"
                 FROM public."VinculacionLaboral"
                 WHERE "IdRegistroPersonal" = :id
                   AND "EstadoVinculacion" = 'EN_PROCESO'
@@ -1148,6 +1148,27 @@ def actualizar_estado_aspirante(
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Guarde nuevamente la entrevista con la descripción académica actual antes de avanzar a Contratación.",
+                )
+
+        # Intervención 07.016: contexto laboral vigente en la entrevista.
+        if nuevo_estado == 24:
+            contexto_laboral = (contexto_actual["ContextoLaboralSeleccion"] or "").strip()
+            if not contexto_laboral:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde primero el concepto final de las referencias en Referencias.",
+                )
+            entrevista_laboral = db.execute(text(f"""
+                SELECT "ContextoLaboralSeleccion"
+                FROM public."EntrevistaCandidato"
+                WHERE ({condiciones_fk}) AND "IdVinculacionLaboral" = :ciclo
+                ORDER BY "FechaCreacion" DESC NULLS LAST, "IdEntrevista" DESC
+                LIMIT 1
+            """), {"id": id_registro, "ciclo": contexto_actual["IdVinculacionLaboral"]}).scalar()
+            if (entrevista_laboral or "").strip() != contexto_laboral:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde nuevamente la entrevista con el concepto final de las referencias actualizado antes de avanzar a Contratación.",
                 )
 
         # QA: confirmación de referencias laborales obligatoria (documento 68).

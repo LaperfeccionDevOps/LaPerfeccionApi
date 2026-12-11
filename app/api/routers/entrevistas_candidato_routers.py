@@ -374,6 +374,22 @@ def contexto_academico_actual(db: Session, id_registro: int, ciclo: int | None =
     return row["IdVinculacionLaboral"], contexto
 
 
+def contexto_laboral_actual(db: Session, id_registro: int, ciclo: int) -> str:
+    # El ciclo ya está bloqueado por contexto_academico_actual.
+    row = db.execute(text("""
+        SELECT "ContextoLaboralSeleccion"
+        FROM public."VinculacionLaboral"
+        WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" = :ciclo
+          AND "EstadoVinculacion" = 'EN_PROCESO'
+    """), {"id": id_registro, "ciclo": ciclo}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=409, detail="No coincide el ciclo laboral abierto del candidato.")
+    contexto = (row["ContextoLaboralSeleccion"] or "").strip()
+    if not contexto:
+        raise HTTPException(status_code=422, detail="Guarde primero el concepto final de las referencias en Referencias.")
+    return contexto
+
+
 def pick_current_value(current: dict[str, Any], candidates: list[str]) -> Any:
     for c in candidates:
         if c in current:
@@ -431,10 +447,14 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
                 ),
             )
 
+        if "ContextoLaboralSeleccion" not in ent_cols:
+            raise HTTPException(status_code=500, detail="Falta la migración del contexto laboral.")
+        contexto_laboral = contexto_laboral_actual(db, id_registro, id_vinculacion_laboral)
+
         datos = fetch_datos_personales(db, id_registro)
 
         # data_to_save: GUARDA EN TODAS LAS FK QUE EXISTAN
-        data_to_save: dict[str, Any] = {"ContextoAcademicoSeleccion": contexto}
+        data_to_save: dict[str, Any] = {"ContextoAcademicoSeleccion": contexto, "ContextoLaboralSeleccion": contexto_laboral}
         for fk in fk_cols:
             if fk in ent_cols:
                 data_to_save[fk] = id_registro
@@ -979,6 +999,9 @@ def actualizar_por_id(id_entrevista: int, payload: EntrevistaActualizar, db: Ses
         if abierto is not None and abierto == ciclo_guardado:
             _, contexto = contexto_academico_actual(db, registro, ciclo_guardado)
             data["ContextoAcademicoSeleccion"] = contexto
+            if "ContextoLaboralSeleccion" not in ent_cols:
+                raise HTTPException(status_code=500, detail="Falta la migración del contexto laboral.")
+            data["ContextoLaboralSeleccion"] = contexto_laboral_actual(db, registro, ciclo_guardado)
 
         # normalizar inputs alternos (si llegan con nombre largo)
         if data.get("ConceptoFinalSeleccion") is not None and data.get("ConceptoFinalS") is None:
