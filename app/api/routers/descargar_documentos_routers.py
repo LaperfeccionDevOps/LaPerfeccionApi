@@ -205,7 +205,7 @@ def resolver_empresa_para_documento(db: Session, body: DocumentoRequest) -> dict
             elegible = db.execute(text('''SELECT EXISTS (
                 SELECT 1 FROM public."RegistroPersonal" rp
                 WHERE rp."IdRegistroPersonal" = :id
-                  AND rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 26, 27, 28)
+                  AND rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 24, 26, 27, 28, 34)
                   AND NOT EXISTS (SELECT 1 FROM public."VinculacionLaboral" vl
                       WHERE vl."IdRegistroPersonal" = rp."IdRegistroPersonal")
             )'''), {"id": id_persona}).scalar()
