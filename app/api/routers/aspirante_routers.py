@@ -1120,6 +1120,36 @@ def actualizar_estado_aspirante(
                     ),
                 )
 
+        # Intervención 07: valoración académica guardada y reflejada en la
+        # entrevista del ciclo actual. No se reutiliza una entrevista histórica.
+        if nuevo_estado == 24:
+            contexto_actual = db.execute(text("""
+                SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion"
+                FROM public."VinculacionLaboral"
+                WHERE "IdRegistroPersonal" = :id
+                  AND "EstadoVinculacion" = 'EN_PROCESO'
+                ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
+                LIMIT 1 FOR UPDATE
+            """), {"id": id_registro}).mappings().first()
+            contexto = (contexto_actual["ContextoAcademicoSeleccion"] or "").strip() if contexto_actual else ""
+            if not contexto:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde primero la descripción académica en Formación y Educación.",
+                )
+            entrevista_academica = db.execute(text(f"""
+                SELECT "ContextoAcademicoSeleccion"
+                FROM public."EntrevistaCandidato"
+                WHERE ({condiciones_fk}) AND "IdVinculacionLaboral" = :ciclo
+                ORDER BY "FechaCreacion" DESC NULLS LAST, "IdEntrevista" DESC
+                LIMIT 1
+            """), {"id": id_registro, "ciclo": contexto_actual["IdVinculacionLaboral"]}).scalar()
+            if (entrevista_academica or "").strip() != contexto:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde nuevamente la entrevista con la descripción académica actual antes de avanzar a Contratación.",
+                )
+
         # QA: confirmación de referencias laborales obligatoria (documento 68).
         # Se verifica el archivo persistido, no solo el formulario diligenciado.
         # Para reintegros, nunca se acepta un documento de otro ciclo laboral.

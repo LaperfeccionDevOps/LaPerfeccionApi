@@ -83,7 +83,11 @@ def actualizar_observaciones_nucleo_familiar(
     if not familiar:
         raise HTTPException(status_code=404, detail="Núcleo familiar no encontrado")
 
-    familiar.Observaciones = payload.observaciones
+    contexto = payload.observaciones.strip()
+    if not contexto:
+        raise HTTPException(status_code=422, detail="El contexto del núcleo familiar es obligatorio")
+
+    familiar.Observaciones = contexto
     db.commit()
     db.refresh(familiar)
 

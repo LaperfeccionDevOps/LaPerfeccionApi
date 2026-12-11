@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from infrastructure.db.deps import get_db
+from infrastructure.security.role_guard import require_roles_ids
 
 router = APIRouter(
     prefix="/api/candidatos",
@@ -162,3 +163,88 @@ def guardar_actualizar_formacion_educacion(
         raise HTTPException(status_code=500, detail="No fue posible actualizar (sin retorno).")
 
     return _row_to_out(row)
+
+
+# Intervención 07: valoración de Selección independiente del aspirante.
+class FormacionSeleccionUpdate(BaseModel):
+    IdNivelEducativo: Optional[int] = None
+    EstudiaActualmente: Optional[Union[bool, str]] = None
+    IdTipoEstadoFormacion: Optional[int] = None
+    ContextoAcademicoSeleccion: str
+    IdVinculacionLaboral: int = Field(gt=0)
+
+    class Config:
+        extra = "forbid"
+
+
+def _ciclo_seleccion(db: Session, id_registro: int, bloquear: bool = False):
+    if bloquear:
+        registro = db.execute(text("""
+            SELECT 1 FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :id FOR UPDATE
+        """), {"id": id_registro}).first()
+        if not registro:
+            raise HTTPException(status_code=404, detail="Aspirante no encontrado")
+    sql = """
+        SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion"
+        FROM public."VinculacionLaboral"
+        WHERE "IdRegistroPersonal" = :id
+          AND "EstadoVinculacion" = 'EN_PROCESO'
+        ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
+        LIMIT 1
+    """
+    if bloquear:
+        sql += " FOR UPDATE"
+    return db.execute(text(sql), {"id": id_registro}).mappings().first()
+
+
+@router.get("/{id_registro_personal}/formacion-educacion/seleccion")
+def obtener_formacion_seleccion(
+    id_registro_personal: int,
+    db: Session = Depends(get_db),
+    current=Depends(require_roles_ids(2)),
+):
+    ciclo = _ciclo_seleccion(db, id_registro_personal)
+    return dict(ciclo) if ciclo else {
+        "IdVinculacionLaboral": None, "ContextoAcademicoSeleccion": None
+    }
+
+
+@router.put("/{id_registro_personal}/formacion-educacion/seleccion")
+def guardar_formacion_seleccion(
+    id_registro_personal: int,
+    payload: FormacionSeleccionUpdate,
+    db: Session = Depends(get_db),
+    current=Depends(require_roles_ids(2)),
+):
+    contexto = payload.ContextoAcademicoSeleccion.strip()
+    if not contexto:
+        raise HTTPException(status_code=422, detail="La descripción académica de Selección es obligatoria.")
+    try:
+        ciclo = _ciclo_seleccion(db, id_registro_personal, bloquear=True)
+        if not ciclo or ciclo["IdVinculacionLaboral"] != payload.IdVinculacionLaboral:
+            raise HTTPException(status_code=409, detail="No coincide el ciclo laboral abierto. Verifique la empresa y vuelva a abrir el candidato.")
+        usuario = str(current.get("email") or current.get("sub") or "seleccion")[:100]
+        row = db.execute(text(SQL_UPDATE), {
+            "id_registro_personal": id_registro_personal,
+            "id_nivel_educativo": payload.IdNivelEducativo,
+            "estudia_actualmente": _normalizar_estudia_actualmente(payload.EstudiaActualmente),
+            "descripcion_formacion_academica": None,
+            "id_tipo_estado_formacion": payload.IdTipoEstadoFormacion,
+            "usuario_actualizacion": usuario,
+        }).mappings().first()
+        db.execute(text("""
+            UPDATE public."VinculacionLaboral"
+            SET "ContextoAcademicoSeleccion" = :contexto
+            WHERE "IdVinculacionLaboral" = :ciclo
+        """), {"contexto": contexto, "ciclo": payload.IdVinculacionLaboral})
+        resultado = _row_to_out(row)
+        resultado.update(ContextoAcademicoSeleccion=contexto, IdVinculacionLaboral=payload.IdVinculacionLaboral)
+        db.commit()
+        return resultado
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="No fue posible guardar la formación de Selección.")

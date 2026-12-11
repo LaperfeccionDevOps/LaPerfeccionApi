@@ -356,6 +356,24 @@ def fetch_ultima_entrevista_por_registro(
     return dict(row._mapping) if row else None
 
 
+def contexto_academico_actual(db: Session, id_registro: int, ciclo: int | None = None):
+    # Mismo orden de bloqueo que Formación y cambio de estado.
+    db.execute(text('SELECT 1 FROM public."RegistroPersonal" WHERE "IdRegistroPersonal" = :id FOR UPDATE'), {"id": id_registro})
+    row = db.execute(text("""
+        SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion"
+        FROM public."VinculacionLaboral"
+        WHERE "IdRegistroPersonal" = :id AND "EstadoVinculacion" = 'EN_PROCESO'
+        ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
+        LIMIT 1 FOR UPDATE
+    """), {"id": id_registro}).mappings().first()
+    if not row or (ciclo is not None and ciclo != row["IdVinculacionLaboral"]):
+        raise HTTPException(status_code=409, detail="No coincide el ciclo laboral abierto del candidato.")
+    contexto = (row["ContextoAcademicoSeleccion"] or "").strip()
+    if not contexto:
+        raise HTTPException(status_code=422, detail="Guarde primero la descripción académica en Formación y Educación.")
+    return row["IdVinculacionLaboral"], contexto
+
+
 def pick_current_value(current: dict[str, Any], candidates: list[str]) -> Any:
     for c in candidates:
         if c in current:
@@ -397,7 +415,9 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
                 detail="Falta IdRegistroPerso / IdRegistroPersonal",
             )
 
-        id_vinculacion_laboral = payload.IdVinculacionLaboral
+        id_vinculacion_laboral, contexto = contexto_academico_actual(db, id_registro, payload.IdVinculacionLaboral)
+        if "ContextoAcademicoSeleccion" not in ent_cols:
+            raise HTTPException(status_code=500, detail="Falta la migración del contexto académico.")
 
         if (
             id_vinculacion_laboral is not None
@@ -414,7 +434,7 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
         datos = fetch_datos_personales(db, id_registro)
 
         # data_to_save: GUARDA EN TODAS LAS FK QUE EXISTAN
-        data_to_save: dict[str, Any] = {}
+        data_to_save: dict[str, Any] = {"ContextoAcademicoSeleccion": contexto}
         for fk in fk_cols:
             if fk in ent_cols:
                 data_to_save[fk] = id_registro
@@ -472,7 +492,7 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
         if pat_bool_final is False:
             manual["PatologiaCual"] = None
 
-        for k, v in manual.items():
+        for k, v in list(manual.items()):
             if k in (
                 "IdRegistroPerso",
                 "IdRegistroPersonal",
@@ -482,17 +502,13 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
 
             # normalizar inputs alternos
             if k == "ConceptoFinalSeleccion" and (manual.get("ConceptoFinalS") is None):
-                manual["ConceptoFinalS"] = v
-                continue
+                k = "ConceptoFinalS"
             if k == "ObservacionesFinales" and (manual.get("ObservacionesF") is None):
-                manual["ObservacionesF"] = v
-                continue
+                k = "ObservacionesF"
             if k == "EntrevistadorPor" and (manual.get("EntrevistadorPo") is None):
-                manual["EntrevistadorPo"] = v
-                continue
+                k = "EntrevistadorPo"
             if k == "HaTenidoAccidentes" and (manual.get("HaTenidoAccide") is None):
-                manual["HaTenidoAccide"] = v
-                continue
+                k = "HaTenidoAccide"
 
             # ✅ NUEVO: Patologías (alias entre sí, para compatibilidad)
             if k == "HaTenidoPatologias" and (manual.get("HaTenidoPatolo") is None):
@@ -942,13 +958,27 @@ def actualizar_por_id(id_entrevista: int, payload: EntrevistaActualizar, db: Ses
         _, fecha_act = get_audit_columns(db)
 
         exists = db.execute(
-            text(f'SELECT 1 FROM {ENT_FULL} WHERE "{pk_col}" = :id'),
+            text(f'SELECT * FROM {ENT_FULL} WHERE "{pk_col}" = :id'),
             {"id": id_entrevista},
         ).fetchone()
         if not exists:
             raise HTTPException(status_code=404, detail="Entrevista no encontrada")
 
+        entrevista = dict(exists._mapping)
+        ciclo_guardado = entrevista.get("IdVinculacionLaboral")
+        if payload.IdVinculacionLaboral is not None and payload.IdVinculacionLaboral != ciclo_guardado:
+            raise HTTPException(status_code=409, detail="La entrevista pertenece a otro ciclo laboral.")
         data = model_dump(payload, exclude_unset=True)
+        # Solo refrescar la valoración para una edición del ciclo abierto.
+        registro = next((entrevista.get(k) for k in get_ent_fk_columns(db) if entrevista.get(k)), None)
+        abierto = db.execute(text("""
+            SELECT "IdVinculacionLaboral" FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id AND "EstadoVinculacion" = 'EN_PROCESO'
+            ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC LIMIT 1
+        """), {"id": registro}).scalar()
+        if abierto is not None and abierto == ciclo_guardado:
+            _, contexto = contexto_academico_actual(db, registro, ciclo_guardado)
+            data["ContextoAcademicoSeleccion"] = contexto
 
         # normalizar inputs alternos (si llegan con nombre largo)
         if data.get("ConceptoFinalSeleccion") is not None and data.get("ConceptoFinalS") is None:
@@ -988,6 +1018,8 @@ def actualizar_por_id(id_entrevista: int, payload: EntrevistaActualizar, db: Ses
             if not col:
                 continue
 
+            if col in params:
+                continue
             if col == "Expedicion":
                 val = normalize_date_value(val)
                 set_parts.append(
