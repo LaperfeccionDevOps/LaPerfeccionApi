@@ -10,7 +10,6 @@ import os
 from datetime import datetime, date, timezone, timedelta
 from html import escape as escape_html
 import re
-from time import perf_counter
 
 from infrastructure.db.deps import get_db
 
@@ -378,6 +377,31 @@ def preparar_datos_empresa(
 
     return datos_documento
 
+def quitar_paginas_finales_vacias_entrevista(pdf_bytes: bytes) -> bytes:
+    # Conservador: solo elimina páginas finales sin operadores de pintura.
+    from io import BytesIO
+    from pypdf import PdfReader, PdfWriter
+    lector = PdfReader(BytesIO(pdf_bytes))
+    limite = len(lector.pages)
+    permitidos = set(b"q Q cm gs cs CS sc SC scn SCN w J j M d ri i m l c v y h re W W* n BT ET Tf Tc Tw Tz TL Tr Ts Td TD Tm T*".split())
+    while limite > 1:
+        pagina = lector.pages[limite - 1]
+        if len(pagina.get('/Annots', []).get_object() if hasattr(pagina.get('/Annots', []), 'get_object') else pagina.get('/Annots', [])) or pagina.get('/AA'):
+            break
+        contenido = pagina.get_contents()
+        if contenido is not None and any(op not in permitidos for _, op in contenido.operations):
+            break
+        limite -= 1
+    if limite == len(lector.pages):
+        return pdf_bytes
+    escritor = PdfWriter(clone_from=lector)
+    for indice in range(len(lector.pages)-1, limite-1, -1):
+        del escritor.pages[indice]
+    salida = BytesIO()
+    escritor.write(salida)
+    return salida.getvalue()
+
+
 class DocumentoFactory:
 
     @staticmethod
@@ -388,7 +412,10 @@ class DocumentoFactory:
 
         plantilla_html = leer_plantilla(tipo)
 
-        print(f"[PDF] Plantilla leída: tipo={tipo}")
+        print(
+            f"Plantilla HTML leída para tipo '{tipo}':\n"
+            f"{plantilla_html[:200]}..."
+        )
 
         return reemplazar_datos_plantilla(
             plantilla_html,
@@ -403,7 +430,14 @@ def reemplazar_datos_plantilla(
     tipo: str
 ) -> str:
 
-    print(f"[PDF] Reemplazando campos: tipo={tipo}, cantidad={len(datos)}")
+    print(
+        f"Reemplazando datos en la plantilla HTML con: {datos}"
+    )
+
+    print(
+        "VALOR DE FUNCIONES:",
+        datos.get("FUNCIONES")
+    )
 
     # Mantiene compatibilidad con el formato anterior,
     # donde los datos podían venir dentro de un único
@@ -489,7 +523,10 @@ async def html_to_pdf_base64(body):
         )
 
     try:
-        print(f"[PDF] Generando documento: caracteres HTML={len(html_content)}")
+        print(
+            "Generando PDF a partir del HTML:\n"
+            f"{html_content[:200]}..."
+        )
 
         wkhtmltopdf_path = (
             r"C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe"
@@ -533,7 +570,6 @@ async def html_to_pdf_base64(body):
                 "zoom": "0.97",
             })
 
-        inicio_conversion = perf_counter()
         pdf_bytes = pdfkit.from_string(
             html_content,
             False,
@@ -541,7 +577,8 @@ async def html_to_pdf_base64(body):
             options=options
         )
 
-        print(f"[PDF] Conversión completada: {perf_counter() - inicio_conversion:.2f} s, bytes={len(pdf_bytes)}")
+        if es_entrevista:
+            pdf_bytes = quitar_paginas_finales_vacias_entrevista(pdf_bytes)
 
         pdf_base64 = base64.b64encode(
             pdf_bytes
@@ -700,7 +737,7 @@ async def generar_documento_pdf_interno(
     else:
         # Se conserva la resolución estricta por ciclo o RQ activa.
         empresa = resolver_empresa_para_documento(db, body)
-        print(f"[PDF] Empresa contratante: {empresa.get('Codigo') or 'SIN ASIGNAR'}")
+        print("EMPRESA CONTRATANTE DOCUMENTO:", empresa)
         datos_documento = preparar_datos_empresa(body.datos, empresa)
         if empresa.get("SinAsignar") and body.tipo == "tratamiento_datos":
             datos_documento["EMPRESA_CODIGO"] = ""
@@ -709,6 +746,18 @@ async def generar_documento_pdf_interno(
             datos_documento["EMPRESA_IDENTIFICACION"] = ""
     # También aplica al tratamiento inicial, sin persona registrada.
     datos_documento["LOGO2"] = datos_documento["LOGO"]
+
+    if body.tipo == "entrevista":
+        # Leer el tipo guardado del ciclo exacto, nunca de otro reintegro.
+        filas_tipo = db.execute(text("""
+            SELECT ds."TipoCargo" FROM public."DatosSeleccion" ds
+            WHERE ds."IdVinculacionLaboral" IS NOT DISTINCT FROM CAST(:ciclo AS bigint)
+              AND (CAST(:persona AS bigint) IS NULL OR ds."IdRegistroPersonal" = CAST(:persona AS bigint))
+              AND (CAST(:ciclo AS bigint) IS NOT NULL OR CAST(:persona AS bigint) IS NOT NULL)
+            LIMIT 2
+        """), {"ciclo": body.IdVinculacionLaboral, "persona": body.IdRegistroPersonal}).scalars().all()
+        etiqueta = {"5": "ADMINISTRATIVO", "6": "OPERATIVO"}.get(str(filas_tipo[0]), "") if len(filas_tipo) == 1 else ""
+        datos_documento["SUFIJO_TIPO_CARGO"] = " – " + etiqueta if etiqueta else ""
 
     # 3. Generar el HTML con la plantilla correspondiente.
     html_modificado = DocumentoFactory.crear_documento(
@@ -746,7 +795,10 @@ async def generar_documento_pdf_interno(
                 html_modificado, fecha_guardado
             )
 
-    print(f"[PDF] HTML preparado: tipo={body.tipo}, caracteres={len(html_modificado)}")
+    print(
+        "HTML modificado generado:\n"
+        f"{html_modificado[:200]}..."
+    )
 
     # 4. Convertir el HTML final a PDF.
     html_request = {

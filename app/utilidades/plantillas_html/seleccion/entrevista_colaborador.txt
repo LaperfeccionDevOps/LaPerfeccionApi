@@ -197,7 +197,7 @@
     <table>
         <tr>
             <td colspan="4" class="section-title">
-                ASPECTOS GENERALES DE LA ENTREVISTA – OPERATIVO
+                ASPECTOS GENERALES DE LA ENTREVISTA@SUFIJO_TIPO_CARGO
             </td>
         </tr>
 
@@ -240,7 +240,7 @@
                 <br>
 
                 <span class="bold">
-                    Validación AM:
+                    Antecedentes médicos (Validación AM):
                 </span>
 
                 @VALIDACION_AM

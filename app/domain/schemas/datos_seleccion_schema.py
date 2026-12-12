@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from typing import Optional, Any
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _parse_bool(v: Any) -> Optional[bool]:
@@ -9,7 +9,7 @@ def _parse_bool(v: Any) -> Optional[bool]:
     if isinstance(v, bool):
         return v
     if isinstance(v, (int, float)):
-        return bool(v)
+        return bool(v) if v in (0, 1) else None
     if isinstance(v, str):
         s = v.strip().lower()
         if s in ("si", "sí", "s", "true", "1", "yes", "y"):
@@ -21,7 +21,9 @@ def _parse_bool(v: Any) -> Optional[bool]:
 
 class DatosSeleccionUpsertRequest(BaseModel):
     IdRegistroPersonal: int
-    FechaProceso: date
+    IdVinculacionLaboral: Optional[int] = Field(default=None, gt=0)
+    # La fecha definitiva se determina en el repositorio.
+    FechaProceso: Optional[date] = None
     TipoCargo: str = Field(min_length=1, max_length=150)
 
     # ✅ Aceptamos ambos nombres (uno u otro)
@@ -29,7 +31,7 @@ class DatosSeleccionUpsertRequest(BaseModel):
     HaTrabajadoAntes: Optional[bool] = None
 
     Arl: Optional[str] = Field(default=None, max_length=130)
-    AntecedentesMedicos: Optional[str] = None
+    AntecedentesMedicos: str = Field(min_length=1)
     Medicamentos: Optional[str] = None
 
     UsuarioActualizacion: str = Field(min_length=1, max_length=120)
@@ -39,18 +41,55 @@ class DatosSeleccionUpsertRequest(BaseModel):
     @classmethod
     def _val_ha_trabajado_empresa(cls, v):
         parsed = _parse_bool(v)
-        return v if parsed is None else parsed
+        if v is not None and parsed is None:
+            raise ValueError("Seleccione SÍ o NO explícitamente.")
+        return parsed
 
     @field_validator("HaTrabajadoAntes", mode="before")
     @classmethod
     def _val_ha_trabajado_alias(cls, v):
         parsed = _parse_bool(v)
-        return v if parsed is None else parsed
+        if v is not None and parsed is None:
+            raise ValueError("Seleccione SÍ o NO explícitamente.")
+        return parsed
+
+
+    @field_validator("FechaProceso", mode="before")
+    @classmethod
+    def _fecha_opcional(cls, v):
+        return None if v == "" else v
+
+    @field_validator("TipoCargo", mode="before")
+    @classmethod
+    def _tipo_cargo(cls, v):
+        codigo = str(v).strip()
+        if codigo not in {"5", "6"}:
+            raise ValueError("Seleccione Administrativo u Operativo.")
+        return codigo
+
+    @field_validator("AntecedentesMedicos")
+    @classmethod
+    def _antecedentes(cls, v):
+        if not v.strip():
+            raise ValueError("Diligencie los antecedentes médicos.")
+        return v.strip()
+
+    @model_validator(mode="after")
+    def _respuesta_explicita(self):
+        principal = self.HaTrabajadoAntesEnLaEmpresa
+        alias = self.HaTrabajadoAntes
+        if principal is None and alias is None:
+            raise ValueError("Indique si ha trabajado antes en la empresa.")
+        if principal is not None and alias is not None and principal != alias:
+            raise ValueError("Las respuestas sobre trabajo anterior no coinciden.")
+        self.HaTrabajadoAntesEnLaEmpresa = principal if principal is not None else alias
+        return self
 
 
 class DatosSeleccionResponse(BaseModel):
     IdDatosSeleccion: int
     IdRegistroPersonal: int
+    IdVinculacionLaboral: Optional[int] = None
     FechaProceso: date
     TipoCargo: str
     HaTrabajadoAntesEnLaEmpresa: bool

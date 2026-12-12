@@ -359,6 +359,22 @@ def fetch_ultima_entrevista_por_registro(
     return dict(row._mapping) if row else None
 
 
+def validar_datos_personales_seleccion(db: Session, id_registro: int, ciclo: int) -> None:
+    filas = db.execute(text("""
+        SELECT "FechaProceso", "TipoCargo", "AntecedentesMedicos", "HaTrabajadoAntesEnLaEmpresa"
+        FROM public."DatosSeleccion"
+        WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" = :ciclo
+        LIMIT 2
+    """), {"id": id_registro, "ciclo": ciclo}).mappings().all()
+    if len(filas) > 1:
+        raise HTTPException(status_code=409, detail="Hay datos de selección duplicados para el ciclo actual.")
+    fila = filas[0] if filas else {}
+    if (not fila.get("FechaProceso") or str(fila.get("TipoCargo")) not in {"5", "6"}
+            or not (fila.get("AntecedentesMedicos") or "").strip()
+            or fila.get("HaTrabajadoAntesEnLaEmpresa") is None):
+        raise HTTPException(status_code=422, detail="Complete y guarde Tipo de cargo, Antecedentes médicos y ¿Ha trabajado antes en la empresa? en Datos Personales del ciclo actual.")
+
+
 def contexto_academico_actual(db: Session, id_registro: int, ciclo: int | None = None):
     # Mismo orden de bloqueo que Formación y cambio de estado.
     db.execute(text('SELECT 1 FROM public."RegistroPersonal" WHERE "IdRegistroPersonal" = :id FOR UPDATE'), {"id": id_registro})
@@ -435,6 +451,7 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
             )
 
         id_vinculacion_laboral, contexto = contexto_academico_actual(db, id_registro, payload.IdVinculacionLaboral)
+        validar_datos_personales_seleccion(db, id_registro, id_vinculacion_laboral)
         if "ContextoAcademicoSeleccion" not in ent_cols:
             raise HTTPException(status_code=500, detail="Falta la migración del contexto académico.")
 
@@ -1008,6 +1025,7 @@ def actualizar_por_id(id_entrevista: int, payload: EntrevistaActualizar, db: Ses
         """), {"id": registro}).scalar()
         if abierto is not None and abierto == ciclo_guardado:
             _, contexto = contexto_academico_actual(db, registro, ciclo_guardado)
+            validar_datos_personales_seleccion(db, registro, ciclo_guardado)
             data["ContextoAcademicoSeleccion"] = contexto
             if "ContextoLaboralSeleccion" not in ent_cols:
                 raise HTTPException(status_code=500, detail="Falta la migración del contexto laboral.")

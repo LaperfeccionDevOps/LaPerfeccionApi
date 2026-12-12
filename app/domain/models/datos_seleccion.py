@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Date, Boolean, Text
+from sqlalchemy import Column, Integer, BigInteger, String, Date, Boolean, Text
 from sqlalchemy.dialects.postgresql import TIMESTAMP
 from sqlalchemy.sql import func
 
@@ -15,6 +15,13 @@ class DatosSeleccion(Base):
     IdDatosSeleccion = Column("IdDatosSeleccion", Integer, primary_key=True, index=True, quote=True)
     IdRegistroPersonal = Column("IdRegistroPersonal", Integer, ForeignKey("RegistroPersonal.IdRegistroPersonal", name="fk_datosseleccion_registropersonal"), nullable=False, index=True, quote=True)
 
+    # Vinculación del proceso de selección; NULL conserva registros previos al ciclo.
+    IdVinculacionLaboral = Column(
+        "IdVinculacionLaboral", BigInteger,
+        # La FK se mantiene en PostgreSQL; esta tabla no está registrada en Base.metadata.
+        nullable=True, quote=True
+    )
+
     FechaProceso = Column("FechaProceso", Date, nullable=False, quote=True)
     TipoCargo = Column("TipoCargo", String(150), nullable=False, quote=True)
 
@@ -23,7 +30,6 @@ class DatosSeleccion(Base):
         "HaTrabajadoAntesEnLaEmpresa",
         Boolean,
         nullable=False,
-        default=False,
         quote=True
     )
 
