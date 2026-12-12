@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -167,6 +167,7 @@ class EntrevistaGuardar(BaseModel):
 
     ConceptoFinalS: str | None = None
     ConceptoFinalSeleccion: str | None = None
+    ConceptoFinalPruebaFisica: Literal["APROBADO", "RECHAZADO"] | None = None
     ObservacionesF: str | None = None
     ObservacionesFinales: str | None = None
     EntrevistadorPo: str | None = None
@@ -196,6 +197,7 @@ class EntrevistaActualizar(BaseModel):
 
     ConceptoFinalS: str | None = None
     ConceptoFinalSeleccion: str | None = None
+    ConceptoFinalPruebaFisica: Literal["APROBADO", "RECHAZADO"] | None = None
     ObservacionesF: str | None = None
     ObservacionesFinales: str | None = None
     EntrevistadorPo: str | None = None
@@ -222,6 +224,7 @@ class DecisionFinalPayload(BaseModel):
     IdVinculacionLaboral: int | None = None
 
     ConceptoFinalSeleccion: str | None = None
+    ConceptoFinalPruebaFisica: Literal["APROBADO", "RECHAZADO"] | None = None
     ConceptoFinalS: str | None = None
     ObservacionesFinales: str | None = None
     ObservacionesF: str | None = None
@@ -487,6 +490,8 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
 
         # Manuales (con alias)
         manual = model_dump(payload, exclude_unset=True)
+        if "ConceptoFinalPruebaFisica" in manual and "ConceptoFinalPruebaFisica" not in ent_cols:
+            raise HTTPException(status_code=500, detail="Falta la migración del concepto de prueba física.")
 
         # ✅ NUEVO: Normalización previa para Patologías (para no dejar incoherencias)
         pat_bool = manual.get("HaTenidoPatologias")
@@ -906,6 +911,7 @@ def obtener_decision_final_alias(
         "ok": True,
         "IdRegistroPersonal": id_registro_perso,
         "ConceptoFinalSeleccion": concepto,
+        "ConceptoFinalPruebaFisica": current.get("ConceptoFinalPruebaFisica"),
         "ObservacionesFinales": observ,
         "EntrevistadorPor": entrev,
     }
@@ -949,6 +955,8 @@ def actualizar_decision_final_alias(
         ConceptoFinalS=concepto,
         ObservacionesF=observ,
         EntrevistadorPo=entrev,
+        **({"ConceptoFinalPruebaFisica": payload.ConceptoFinalPruebaFisica}
+           if "ConceptoFinalPruebaFisica" in model_dump(payload, exclude_unset=True) else {}),
     )
     return actualizar_por_id(id_entrevista, patch, db)
 
@@ -989,6 +997,8 @@ def actualizar_por_id(id_entrevista: int, payload: EntrevistaActualizar, db: Ses
         if payload.IdVinculacionLaboral is not None and payload.IdVinculacionLaboral != ciclo_guardado:
             raise HTTPException(status_code=409, detail="La entrevista pertenece a otro ciclo laboral.")
         data = model_dump(payload, exclude_unset=True)
+        if "ConceptoFinalPruebaFisica" in data and "ConceptoFinalPruebaFisica" not in ent_cols:
+            raise HTTPException(status_code=500, detail="Falta la migración del concepto de prueba física.")
         # Solo refrescar la valoración para una edición del ciclo abierto.
         registro = next((entrevista.get(k) for k in get_ent_fk_columns(db) if entrevista.get(k)), None)
         abierto = db.execute(text("""
@@ -1100,6 +1110,7 @@ def obtener_decision_final(
         "ok": True,
         "IdRegistroPersonal": id_registro_perso,
         "ConceptoFinalSeleccion": concepto,
+        "ConceptoFinalPruebaFisica": current.get("ConceptoFinalPruebaFisica"),
         "ObservacionesFinales": observ,
         "EntrevistadorPor": entrev,
     }
@@ -1139,6 +1150,8 @@ def actualizar_decision_final(
         ConceptoFinalS=concepto,
         ObservacionesF=observ,
         EntrevistadorPo=entrev,
+        **({"ConceptoFinalPruebaFisica": payload.ConceptoFinalPruebaFisica}
+           if "ConceptoFinalPruebaFisica" in model_dump(payload, exclude_unset=True) else {}),
     )
     return actualizar_por_id(id_entrevista, patch, db)
 
