@@ -168,7 +168,8 @@ def listar_zonas(
                 "NombreZona"
             FROM public."TipoZonaSeleccion"
             WHERE "Activo" = true
-            ORDER BY "NombreZona" ASC
+            ORDER BY "OrdenVisualizacion" ASC NULLS LAST,
+                     "NombreZona" ASC
         """)
     ).mappings().all()
 
