@@ -1171,6 +1171,63 @@ def actualizar_estado_aspirante(
                     ),
                 )
 
+        # Intervención 07: valoración académica guardada y reflejada en la
+        # entrevista del ciclo actual. No se reutiliza una entrevista histórica.
+        if nuevo_estado == 24:
+            contexto_actual = db.execute(text("""
+                SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion", "ContextoLaboralSeleccion"
+                FROM public."VinculacionLaboral"
+                WHERE "IdRegistroPersonal" = :id
+                  AND "EstadoVinculacion" = 'EN_PROCESO'
+                ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
+                LIMIT 1 FOR UPDATE
+            """), {"id": id_registro}).mappings().first()
+            if contexto_actual is None:
+                # Primer ingreso sin empresa: usar exclusivamente el borrador neutral.
+                # La misma validación de entrevista excluye históricos y duplicados.
+                from api.routers.entrevistas_candidato_routers import _contextos_neutrales
+                contexto_actual = dict(_contextos_neutrales(db, id_registro))
+                contexto_actual["IdVinculacionLaboral"] = None
+            contexto = (contexto_actual["ContextoAcademicoSeleccion"] or "").strip()
+            if not contexto:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde primero la descripción académica en Formación y Educación.",
+                )
+            entrevista_academica = db.execute(text(f"""
+                SELECT "ContextoAcademicoSeleccion"
+                FROM public."EntrevistaCandidato"
+                WHERE ({condiciones_fk}) AND "IdVinculacionLaboral" IS NOT DISTINCT FROM :ciclo
+                ORDER BY "FechaCreacion" DESC NULLS LAST, "IdEntrevista" DESC
+                LIMIT 1
+            """), {"id": id_registro, "ciclo": contexto_actual["IdVinculacionLaboral"]}).scalar()
+            if (entrevista_academica or "").strip() != contexto:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde nuevamente la entrevista con la descripción académica actual antes de avanzar a Contratación.",
+                )
+
+        # Intervención 07.016: contexto laboral vigente en la entrevista.
+        if nuevo_estado == 24:
+            contexto_laboral = (contexto_actual["ContextoLaboralSeleccion"] or "").strip()
+            if not contexto_laboral:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde primero el concepto final de las referencias en Referencias.",
+                )
+            entrevista_laboral = db.execute(text(f"""
+                SELECT "ContextoLaboralSeleccion"
+                FROM public."EntrevistaCandidato"
+                WHERE ({condiciones_fk}) AND "IdVinculacionLaboral" IS NOT DISTINCT FROM :ciclo
+                ORDER BY "FechaCreacion" DESC NULLS LAST, "IdEntrevista" DESC
+                LIMIT 1
+            """), {"id": id_registro, "ciclo": contexto_actual["IdVinculacionLaboral"]}).scalar()
+            if (entrevista_laboral or "").strip() != contexto_laboral:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Guarde nuevamente la entrevista con el concepto final de las referencias actualizado antes de avanzar a Contratación.",
+                )
+
         # QA: confirmación de referencias laborales obligatoria (documento 68).
         # Se verifica el archivo persistido, no solo el formulario diligenciado.
         # Para reintegros, nunca se acepta un documento de otro ciclo laboral.
@@ -1281,6 +1338,15 @@ def actualizar_estado_aspirante(
             resultado_vinculacion_rq = _asegurar_vinculacion_nueva_desde_rq(
                 db, id_registro, usuario_movimiento
             )
+            if resultado_vinculacion_rq.get("accion") in (
+                "CICLO_CREADO_DESDE_RQ", "EMPRESA_ASIGNADA_A_CICLO_ABIERTO"
+            ):
+                from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+                _actualizar_logos_documentos_primer_ciclo(
+                    db, id_registro,
+                    resultado_vinculacion_rq["IdVinculacionLaboral"],
+                    resultado_vinculacion_rq["IdEmpresaContratante"],
+                )
 
         db.execute(
             text("""

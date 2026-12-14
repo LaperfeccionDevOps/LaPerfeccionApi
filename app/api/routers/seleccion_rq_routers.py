@@ -799,6 +799,36 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
     '''), params).first()
     if duplicados:
         raise HTTPException(409, "Documentos de Seleccion duplicados; requiere revision.")
+    # Adoptar únicamente un borrador inequívoco de DatosSeleccion.
+    # El guard anterior excluye reintegros, migrados e históricos.
+    datos = db.execute(text('''
+        SELECT "IdDatosSeleccion", "IdVinculacionLaboral",
+               "ContextoAcademicoSeleccion", "ContextoLaboralSeleccion"
+        FROM public."DatosSeleccion"
+        WHERE "IdRegistroPersonal" = :persona
+        ORDER BY "IdDatosSeleccion" FOR UPDATE
+    '''), params).mappings().all()
+    neutros = [d for d in datos if d["IdVinculacionLaboral"] is None]
+    if neutros:
+        if len(datos) != 1:
+            raise HTTPException(409, "Datos de Seleccion ambiguos; requiere revision antes de asociar el ciclo.")
+        db.execute(text('''
+            UPDATE public."VinculacionLaboral"
+            SET "ContextoAcademicoSeleccion" = COALESCE(
+                    NULLIF(BTRIM("ContextoAcademicoSeleccion"), ''), :academico),
+                "ContextoLaboralSeleccion" = COALESCE(
+                    NULLIF(BTRIM("ContextoLaboralSeleccion"), ''), :laboral)
+            WHERE "IdVinculacionLaboral" = :ciclo
+              AND "IdRegistroPersonal" = :persona
+        '''), {**params, "academico": neutros[0]["ContextoAcademicoSeleccion"],
+                         "laboral": neutros[0]["ContextoLaboralSeleccion"]})
+        db.execute(text('''
+            UPDATE public."DatosSeleccion"
+            SET "IdVinculacionLaboral" = :ciclo
+            WHERE "IdDatosSeleccion" = :dato
+              AND "IdRegistroPersonal" = :persona
+              AND "IdVinculacionLaboral" IS NULL
+        '''), {**params, "dato": neutros[0]["IdDatosSeleccion"]})
     # Asociar datos previos solo al primer ciclo NUEVO sin antecedentes.
     # Los registros dependientes conservan sus identificadores originales.
     for tabla in ("EntrevistaCandidato", "ExperienciaLaboral", "Referencia"):

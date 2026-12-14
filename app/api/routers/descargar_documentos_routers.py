@@ -377,6 +377,31 @@ def preparar_datos_empresa(
 
     return datos_documento
 
+def quitar_paginas_finales_vacias_entrevista(pdf_bytes: bytes) -> bytes:
+    # Conservador: solo elimina páginas finales sin operadores de pintura.
+    from io import BytesIO
+    from pypdf import PdfReader, PdfWriter
+    lector = PdfReader(BytesIO(pdf_bytes))
+    limite = len(lector.pages)
+    permitidos = set(b"q Q cm gs cs CS sc SC scn SCN w J j M d ri i m l c v y h re W W* n BT ET Tf Tc Tw Tz TL Tr Ts Td TD Tm T*".split())
+    while limite > 1:
+        pagina = lector.pages[limite - 1]
+        if len(pagina.get('/Annots', []).get_object() if hasattr(pagina.get('/Annots', []), 'get_object') else pagina.get('/Annots', [])) or pagina.get('/AA'):
+            break
+        contenido = pagina.get_contents()
+        if contenido is not None and any(op not in permitidos for _, op in contenido.operations):
+            break
+        limite -= 1
+    if limite == len(lector.pages):
+        return pdf_bytes
+    escritor = PdfWriter(clone_from=lector)
+    for indice in range(len(lector.pages)-1, limite-1, -1):
+        del escritor.pages[indice]
+    salida = BytesIO()
+    escritor.write(salida)
+    return salida.getvalue()
+
+
 class DocumentoFactory:
 
     @staticmethod
@@ -552,6 +577,9 @@ async def html_to_pdf_base64(body):
             options=options
         )
 
+        if es_entrevista:
+            pdf_bytes = quitar_paginas_finales_vacias_entrevista(pdf_bytes)
+
         pdf_base64 = base64.b64encode(
             pdf_bytes
         ).decode("utf-8")
@@ -718,6 +746,18 @@ async def generar_documento_pdf_interno(
             datos_documento["EMPRESA_IDENTIFICACION"] = ""
     # También aplica al tratamiento inicial, sin persona registrada.
     datos_documento["LOGO2"] = datos_documento["LOGO"]
+
+    if body.tipo == "entrevista":
+        # Leer el tipo guardado del ciclo exacto, nunca de otro reintegro.
+        filas_tipo = db.execute(text("""
+            SELECT ds."TipoCargo" FROM public."DatosSeleccion" ds
+            WHERE ds."IdVinculacionLaboral" IS NOT DISTINCT FROM CAST(:ciclo AS bigint)
+              AND (CAST(:persona AS bigint) IS NULL OR ds."IdRegistroPersonal" = CAST(:persona AS bigint))
+              AND (CAST(:ciclo AS bigint) IS NOT NULL OR CAST(:persona AS bigint) IS NOT NULL)
+            LIMIT 2
+        """), {"ciclo": body.IdVinculacionLaboral, "persona": body.IdRegistroPersonal}).scalars().all()
+        etiqueta = {"5": "ADMINISTRATIVO", "6": "OPERATIVO"}.get(str(filas_tipo[0]), "") if len(filas_tipo) == 1 else ""
+        datos_documento["SUFIJO_TIPO_CARGO"] = " – " + etiqueta if etiqueta else ""
 
     # 3. Generar el HTML con la plantilla correspondiente.
     html_modificado = DocumentoFactory.crear_documento(

@@ -16,6 +16,7 @@ from openpyxl.chart.label import DataLabelList
 from domain.schemas.registro_personal_update_schema import RegistroPersonalUpdateRequest
 from repositories.registro_personal_repo import RegistroPersonalRepository
 from infrastructure.db.deps import get_db
+from infrastructure.security.role_guard import require_roles_ids
 from services.datos_seleccion_service import DatosSeleccionService
 from api.routers.aspirante_routers import require_listado_aspirantes_seleccion
 from domain.schemas.datos_seleccion_schema import (
@@ -4440,6 +4441,7 @@ def generar_reporte_excel_seleccion(
 def obtener_datos_seleccion(
     id_registro_personal: int,
     db: Annotated[Session, Depends(get_db)],
+    current=Depends(require_listado_aspirantes_seleccion),
 ):
     data = service.obtener_por_registro_personal(db, id_registro_personal)
     if not data:
@@ -4455,18 +4457,10 @@ def obtener_datos_seleccion(
 def upsert_datos_seleccion(
     body: DatosSeleccionUpsertRequest,
     db: Annotated[Session, Depends(get_db)],
+    current=Depends(require_roles_ids(5, 2, 13, 15)),
 ):
-    payload = body.model_dump(exclude_none=True)
-
-    if "HaTrabajadoAntesEnLaEmpresa" in payload:
-        parsed = _parse_bool(payload.get("HaTrabajadoAntesEnLaEmpresa"))
-        if parsed is None:
-            payload.pop("HaTrabajadoAntesEnLaEmpresa", None)
-        else:
-            payload["HaTrabajadoAntesEnLaEmpresa"] = parsed
-
-    payload.pop("HaTrabajadoAntes", None)
-
+    # El schema ya valida y normaliza la respuesta explícita, incluido False.
+    payload = body.model_dump(exclude_none=True, exclude={"HaTrabajadoAntes", "FechaProceso"})
     data = service.upsert(db, payload)
 
     if getattr(data, "FechaActualizacion", None) is None:
