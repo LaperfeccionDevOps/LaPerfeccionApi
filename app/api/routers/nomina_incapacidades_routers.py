@@ -2550,6 +2550,99 @@ def simular_liquidacion_nomina(
     return resultado
 
 
+class AjusteManualIncapacidadRequest(BaseModel):
+    valor_empresa: Decimal
+    valor_entidad: Decimal
+    contexto_calculo: dict
+
+
+def _servicio_ajuste_manual(db, id_incapacidad, id_evento, *, bloquear=False):
+    servicio = LiquidacionIncapacidadesService(db)
+    actual = (servicio.repo._bloquear_ajuste_preliminar(id_incapacidad)
+              if bloquear else servicio.repo._obtener_incapacidad_activa(id_incapacidad))
+    if str(actual["Estado"] or "").strip().upper() != "REGISTRADA":
+        raise ValueError("La incapacidad debe estar registrada")
+    if actual["EsProrroga"]:
+        elegido = id_evento or actual["IdIncapacidadEvento"]
+        if not elegido or (actual["IdIncapacidadEvento"] and actual["IdIncapacidadEvento"] != elegido):
+            raise ValueError("Seleccione un evento compatible")
+        if bloquear:
+            servicio.repo.bloquear_evento(elegido)
+        servicio, _ = _preparar_evento_consulta(db, id_incapacidad, elegido)
+    elif id_evento is not None:
+        raise ValueError("La incapacidad inicial no requiere seleccionar evento")
+    return servicio
+
+
+def _vista_ajuste_manual(servicio, id_incapacidad):
+    fuentes, previos, original = servicio.calcular_base_ajuste(id_incapacidad)
+    ajuste = servicio.repo.obtener_ajuste_manual(id_incapacidad)
+    error = None
+    try:
+        resultado = servicio.aplicar_ajuste(fuentes, previos, original, ajuste)
+    except ValueError as exc:
+        resultado = original
+        error = str(exc)
+    return {"Resultado": resultado, "Original": original, "AjusteManual": ajuste,
+            "ErrorAjuste": error, "ContextoCalculo": servicio.contexto_ajuste(fuentes, previos),
+            "SalarioBasico": fuentes["salario"]["SalarioBasico"],
+            "SalarioMinimo": fuentes["minimo"]["SalarioMinimo"],
+            "FechaReferenciaSalarial": fuentes["FechaReferenciaSalarial"]}
+
+
+@router.get("/{id_incapacidad}/liquidacion/ajuste-manual")
+def consultar_ajuste_manual_nomina(id_incapacidad: int, db: Session = Depends(get_db),
+        usuario_actual=Depends(get_current_user), id_evento: int | None = Query(default=None, gt=0)):
+    _validar_gestion_nomina(usuario_actual)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
+    try:
+        return _vista_ajuste_manual(_servicio_ajuste_manual(db, id_incapacidad, id_evento), id_incapacidad)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.put("/{id_incapacidad}/liquidacion/ajuste-manual")
+def guardar_ajuste_manual_nomina(id_incapacidad: int, datos: AjusteManualIncapacidadRequest,
+        db: Session = Depends(get_db), usuario_actual=Depends(get_current_user),
+        id_evento: int | None = Query(default=None, gt=0)):
+    _validar_gestion_nomina(usuario_actual)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
+    try:
+        servicio = _servicio_ajuste_manual(db, id_incapacidad, id_evento, bloquear=True)
+        fuentes, previos, _ = servicio.calcular_base_ajuste(id_incapacidad)
+        if datos.contexto_calculo != servicio.contexto_ajuste(fuentes, previos):
+            raise ValueError("El contexto cambio; vuelva a consultar el calculo")
+        servicio.guardar_ajuste_preliminar(id_incapacidad, datos.valor_empresa,
+            datos.valor_entidad, _obtener_usuario_gestion(usuario_actual))
+        respuesta = _vista_ajuste_manual(servicio, id_incapacidad)
+        db.commit()
+        return respuesta
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.delete("/{id_incapacidad}/liquidacion/ajuste-manual")
+def eliminar_ajuste_manual_nomina(id_incapacidad: int, db: Session = Depends(get_db),
+        usuario_actual=Depends(get_current_user), id_evento: int | None = Query(default=None, gt=0)):
+    _validar_gestion_nomina(usuario_actual)
+    _validar_consulta_financiera(db, usuario_actual, id_incapacidad)
+    try:
+        servicio = LiquidacionIncapacidadesService(db)
+        servicio.repo.eliminar_ajuste_manual(id_incapacidad)
+        db.commit()
+        return {"success": True}
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
 # INC-01: un expediente documental por incapacidad aprobada.
 def _guardar_consolidado_carpeta_activos(db, id_incapacidad):
     from pathlib import Path
