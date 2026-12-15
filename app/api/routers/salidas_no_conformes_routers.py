@@ -1255,6 +1255,249 @@ def _cambiar_activo_snc(db: Session, current: dict, id_snc: int,
             "mensaje": "SNC reactivada." if nuevo_activo else "SNC inhabilitada."}
 
 
+# Reasignación administrativa: no modifica el estado ni las fechas base de SLA.
+_ESTADOS_REASIGNABLES_SNC = ("ABIERTO", "EN_GESTION", "DEVUELTO")
+
+
+def _exigir_reasignacion_snc(db: Session, current: dict) -> None:
+    _exigir_superadmin_snc(db, current)
+    # Además del guard utilizado por Administración SNC, exigir el rol 5
+    # del contexto autenticado. No se aceptan roles enviados por el cliente.
+    if not any(str(rol) == '5' for rol in (current.get('roles_ids') or [])):
+        raise HTTPException(403, "La reasignación es exclusiva de SuperAdmin (rol 5).")
+
+
+class ReasignarSNC(BaseModel):
+    id_area_responsable_snc: int = Field(gt=0)
+    id_responsable_snc: int = Field(gt=0)
+    # La vista previa es una instantánea; nunca determina el destino real.
+    id_usuario_destino_esperado: UUID
+    id_correo_destino_esperado: int = Field(gt=0)
+    correo_destino_esperado: str = Field(min_length=1)
+    id_area_responsable_actual: int = Field(gt=0)
+    id_responsable_actual: int = Field(gt=0)
+    id_usuario_responsable_actual: UUID | None
+    fecha_actualizacion_actual: datetime | None
+    motivo: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("motivo")
+    @classmethod
+    def validar_motivo(cls, valor: str) -> str:
+        valor = valor.strip()
+        if not valor:
+            raise ValueError("El motivo de reasignación es obligatorio.")
+        return valor
+
+
+_CONSULTA_REASIGNACION_SNC = '''
+    SELECT s."IdSalidaNoConforme" AS id, s."Activo" AS activo,
+           s."Estado" AS estado, s."Descripcion" AS descripcion,
+           s."FechaSNC" AS fecha_snc, s."FechaCreacion" AS fecha_creacion,
+           s."FechaActualizacion" AS fecha_actualizacion,
+           s."IdUsuarioCreador" AS id_usuario_creador,
+           uc."NombreUsuario" AS usuario_creador,
+           s."IdAreaOrigenSNC" AS id_area_origen_snc,
+           ao."NombreArea" AS area_origen,
+           s."IdAreaResponsableSNC" AS id_area_responsable_snc,
+           s."IdResponsableSNC" AS id_responsable_snc,
+           s."IdUsuarioResponsable" AS id_usuario_responsable,
+           s."IdCorreoDestinatario" AS id_correo_destinatario,
+           cd."Correo" AS correo_destinatario,
+           a."NombreArea" AS area_responsable,
+           r."NombreResponsable" AS responsable,
+           ur."NombreUsuario" AS usuario_responsable,
+           p."NombreProceso" AS proceso
+    FROM public."SalidaNoConforme" s
+    LEFT JOIN public."AreaResponsableSNC" a ON a."IdAreaResponsableSNC" = s."IdAreaResponsableSNC"
+    LEFT JOIN public."ResponsableSNC" r ON r."IdResponsableSNC" = s."IdResponsableSNC"
+    LEFT JOIN public."Usuario" ur ON ur."IdUsuario" = s."IdUsuarioResponsable"
+    LEFT JOIN public."ProcesoSNC" p ON p."IdProcesoSNC" = s."IdProcesoSNC"
+    LEFT JOIN public."CorreoSNC" cd ON cd."IdCorreoSNC" = s."IdCorreoDestinatario"
+    LEFT JOIN public."Usuario" uc ON uc."IdUsuario" = s."IdUsuarioCreador"
+    LEFT JOIN public."AreaResponsableSNC" ao ON ao."IdAreaResponsableSNC" = s."IdAreaOrigenSNC"
+    WHERE s."IdSalidaNoConforme" = :id
+'''
+
+
+def _obtener_snc_reasignacion(db: Session, id_snc: int, *, bloquear: bool = False):
+    if id_snc <= 0:
+        raise HTTPException(422, "Número de SNC inválido.")
+    fila = db.execute(text(_CONSULTA_REASIGNACION_SNC + (' FOR UPDATE OF s' if bloquear else '')),
+                      {'id': id_snc}).mappings().first()
+    if not fila:
+        raise HTTPException(404, "La SNC no existe.")
+    return fila
+
+
+# Solo responsables configurados para SNC, con área, cuenta y correo activos.
+_RESPONSABLES_REASIGNACION_SNC = '''
+    SELECT r."IdResponsableSNC" AS id_responsable_snc,
+           r."NombreResponsable" AS responsable,
+           r."IdUsuario" AS id_usuario_responsable,
+           u."NombreUsuario" AS usuario_responsable,
+           a."IdAreaResponsableSNC" AS id_area_responsable_snc,
+           a."NombreArea" AS area_responsable,
+           c."IdCorreoSNC" AS id_correo_destinatario,
+           c."Correo" AS correo_destinatario
+    FROM public."AreaResponsableGestionSNC" ar
+    INNER JOIN public."AreaResponsableSNC" a
+        ON a."IdAreaResponsableSNC" = ar."IdAreaResponsableSNC" AND a."Activo" = TRUE
+    INNER JOIN public."ResponsableSNC" r
+        ON r."IdResponsableSNC" = ar."IdResponsableSNC" AND r."Activo" = TRUE
+    INNER JOIN public."Usuario" u ON u."IdUsuario" = r."IdUsuario"
+        AND UPPER(TRIM(COALESCE(u."HashEstado", ''))) = 'ACTIVO'
+    INNER JOIN public."CorreoSNC" c ON c."IdCorreoSNC" = r."IdCorreoSNC" AND c."Activo" = TRUE
+    WHERE ar."Activo" = TRUE
+      AND NULLIF(BTRIM(c."Correo"), '') IS NOT NULL
+      AND POSITION('@' IN c."Correo") > 1
+      AND POSITION(CHR(10) IN c."Correo") = 0
+      AND POSITION(CHR(13) IN c."Correo") = 0
+'''
+
+
+@router.get('/general/reasignacion/responsables')
+def listar_responsables_reasignacion_snc(
+    id_area: int | None = None,
+    db: Session = Depends(get_db), current: dict = Depends(get_current_user),
+):
+    _exigir_reasignacion_snc(db, current)
+    if id_area is not None and id_area <= 0:
+        raise HTTPException(422, "Área inválida.")
+    sql = _RESPONSABLES_REASIGNACION_SNC
+    params = {}
+    if id_area is not None:
+        sql += ' AND a."IdAreaResponsableSNC" = :area'
+        params['area'] = id_area
+    sql += (' ORDER BY a."OrdenVisualizacion" ASC NULLS LAST, a."IdAreaResponsableSNC",'
+            ' ar."OrdenVisualizacion" ASC, r."OrdenVisualizacion" ASC, r."IdResponsableSNC"')
+    filas = db.execute(text(sql), params).mappings().all()
+    # Si el catálogo contiene relaciones repetidas, no duplicar opciones.
+    unicos = {}
+    for fila in filas:
+        dato = _serializar_snc(fila)
+        dato['correo_destinatario'] = dato['correo_destinatario'].strip()
+        unicos[(dato['id_area_responsable_snc'], dato['id_responsable_snc'])] = dato
+    return list(unicos.values())
+
+
+@router.get('/general/reasignacion/{id_snc}')
+def consultar_reasignacion_snc(
+    id_snc: int, db: Session = Depends(get_db), current: dict = Depends(get_current_user),
+):
+    _exigir_reasignacion_snc(db, current)
+    fila = _obtener_snc_reasignacion(db, id_snc)
+    historial = db.execute(text('''
+        SELECT h."IdHistorialSalidaNoConforme" AS id, h."Observacion" AS motivo,
+               h."FechaAccion" AS fecha, u."NombreUsuario" AS usuario,
+               h."EstadoAnterior" AS estado_anterior, h."EstadoNuevo" AS estado_nuevo
+        FROM public."HistorialSalidaNoConforme" h
+        LEFT JOIN public."Usuario" u ON u."IdUsuario" = h."IdUsuarioAccion"
+        WHERE h."IdSalidaNoConforme" = :id AND h."TipoAccion" = 'REASIGNACION'
+        ORDER BY h."FechaAccion" DESC, h."IdHistorialSalidaNoConforme" DESC
+    '''), {'id': id_snc}).mappings().all()
+    return {**_serializar_snc(fila),
+            'puede_reasignar': bool(fila['activo'] and fila['estado'] in _ESTADOS_REASIGNABLES_SNC),
+            'auditoria': [dict(h) for h in historial]}
+
+
+@router.patch('/general/reasignacion/{id_snc}')
+def reasignar_snc(
+    id_snc: int, datos: ReasignarSNC, background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db), current: dict = Depends(get_current_user),
+):
+    _exigir_reasignacion_snc(db, current)
+    usuario_admin = _id_usuario_actual(current)
+    try:
+        anterior = _obtener_snc_reasignacion(db, id_snc, bloquear=True)
+        if not anterior['activo'] or anterior['estado'] not in _ESTADOS_REASIGNABLES_SNC:
+            raise HTTPException(409, "Solo se pueden reasignar SNC activas pendientes de respuesta.")
+        if (anterior['id_area_responsable_snc'] != datos.id_area_responsable_actual
+                or anterior['id_responsable_snc'] != datos.id_responsable_actual
+                or anterior['id_usuario_responsable'] != datos.id_usuario_responsable_actual
+                or anterior['fecha_actualizacion'] != datos.fecha_actualizacion_actual):
+            raise HTTPException(409, "La SNC cambió desde que la consultó. Vuelva a consultar antes de reasignar.")
+        nuevo = db.execute(text(_RESPONSABLES_REASIGNACION_SNC + '''
+            AND a."IdAreaResponsableSNC" = :area
+            AND r."IdResponsableSNC" = :responsable
+            LIMIT 1 FOR SHARE OF ar, a, r, u, c
+        '''), {'area': datos.id_area_responsable_snc,
+                'responsable': datos.id_responsable_snc}).mappings().first()
+        if not nuevo:
+            raise HTTPException(422, "Seleccione un responsable activo del área elegida con usuario y correo activos.")
+        if (nuevo['id_usuario_responsable'] != datos.id_usuario_destino_esperado
+                or nuevo['id_correo_destinatario'] != datos.id_correo_destino_esperado
+                or nuevo['correo_destinatario'].strip() != datos.correo_destino_esperado):
+            raise HTTPException(409, "La configuración del destinatario cambió. Actualice el detalle y revise el nuevo correo antes de confirmar.")
+        if (nuevo['id_usuario_responsable'] == anterior['id_usuario_responsable']
+                and nuevo['id_responsable_snc'] == anterior['id_responsable_snc']
+                and nuevo['id_area_responsable_snc'] == anterior['id_area_responsable_snc']):
+            raise HTTPException(409, "La SNC ya está asignada a ese responsable en esa área.")
+
+        # Instantánea legible para conservar los nombres e identificadores
+        # anteriores aunque posteriormente cambie el catálogo de usuarios.
+        observacion = (
+            f"Reasignación administrativa.\n"
+            f"Responsable anterior: {anterior['responsable'] or 'Sin responsable'} "
+            f"(ID {anterior['id_responsable_snc']}; usuario {anterior['usuario_responsable'] or 'Sin cuenta'}; "
+            f"ID usuario {anterior['id_usuario_responsable'] or 'Sin asignar'}). "
+            f"Área anterior: {anterior['area_responsable'] or 'Sin área'} (ID {anterior['id_area_responsable_snc']}).\n"
+            f"Nuevo responsable: {nuevo['responsable']} (ID {nuevo['id_responsable_snc']}; "
+            f"usuario {nuevo['usuario_responsable']}; ID usuario {nuevo['id_usuario_responsable']}). "
+            f"Nueva área: {nuevo['area_responsable']} (ID {nuevo['id_area_responsable_snc']}).\n"
+            f"Correo destinatario anterior: {anterior['correo_destinatario'] or 'Sin correo'} "
+            f"(ID {anterior['id_correo_destinatario']}).\n"
+            f"Nuevo correo destinatario: {nuevo['correo_destinatario'].strip()} "
+            f"(ID {nuevo['id_correo_destinatario']}).\n"
+            f"Motivo: {datos.motivo}"
+        )
+        db.execute(text('''
+            UPDATE public."SalidaNoConforme"
+            SET "IdAreaResponsableSNC" = :area,
+                "IdResponsableSNC" = :responsable,
+                "IdUsuarioResponsable" = :usuario_responsable,
+                "IdCorreoDestinatario" = :correo,
+                "FechaActualizacion" = CURRENT_TIMESTAMP
+            WHERE "IdSalidaNoConforme" = :id
+        '''), {'id': id_snc, 'area': nuevo['id_area_responsable_snc'],
+                'responsable': nuevo['id_responsable_snc'],
+                'usuario_responsable': nuevo['id_usuario_responsable'],
+                'correo': nuevo['id_correo_destinatario']})
+        # No alterar creador, área origen, correo remitente, Estado, FechaSNC,
+        # FechaCreacion, gestiones, adjuntos ni los demás eventos históricos.
+        db.execute(text('''
+            INSERT INTO public."HistorialSalidaNoConforme" (
+                "IdSalidaNoConforme", "IdUsuarioAccion", "TipoAccion",
+                "EstadoAnterior", "EstadoNuevo", "Observacion", "FechaAccion"
+            ) VALUES (:id, :usuario, 'REASIGNACION', :estado, :estado, :observacion, CURRENT_TIMESTAMP)
+        '''), {'id': id_snc, 'usuario': usuario_admin, 'estado': anterior['estado'],
+                'observacion': observacion})
+        ambiente = _ambiente_snc(db)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "No se pudo reasignar la SNC por una restricción de datos.") from exc
+    except Exception:
+        db.rollback()
+        raise
+
+    # Avisar únicamente al destino validado y después del commit. Se envía
+    # el caso asignado, no los motivos internos sobre la salida del anterior.
+    background_tasks.add_task(
+        _enviar_aviso_snc, id_snc, nuevo['correo_destinatario'].strip(),
+        nuevo['responsable'], anterior['descripcion'], anterior['fecha_snc'].isoformat(),
+        ambiente,
+    )
+    return {'id': id_snc, 'estado': anterior['estado'],
+            'id_area_responsable_snc': nuevo['id_area_responsable_snc'],
+            'id_responsable_snc': nuevo['id_responsable_snc'],
+            'id_usuario_responsable': str(nuevo['id_usuario_responsable']),
+            'responsable': nuevo['responsable'], 'area_responsable': nuevo['area_responsable'],
+            'id_correo_destinatario': nuevo['id_correo_destinatario'],
+            'correo_destinatario': nuevo['correo_destinatario'].strip(),
+            'notificacion_programada': True,
+            'mensaje': 'SNC reasignada correctamente.'}
+
+
 @router.get('/general')
 def listar_snc_general(
     estado: str | None = None, busqueda: str | None = None,
