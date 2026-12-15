@@ -5,7 +5,7 @@ from typing import Optional
 from datetime import timezone
 from io import BytesIO
 
-from fastapi import APIRouter, Depends, Form, HTTPException, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -1365,6 +1365,177 @@ def actualizar_tipificacion_rq(
 # ============================================================
 # VINCULAR CANDIDATO A RQ
 # ============================================================
+
+@router.get("/{id_rq_operaciones}/candidatos-disponibles")
+def listar_candidatos_disponibles_rq(
+    id_rq_operaciones: int,
+    search: str = Query("", max_length=100),
+    solo_perfil: bool = Query(True),
+    limit: int = Query(30, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current=Depends(require_seleccion_rq),
+):
+    """Consulta de solo lectura para sugerencias y búsqueda manual en una RQ.
+
+    La asignación de perfil vigente se obtiene del último registro de
+    AsignacionPerfilZonaSeleccion. Se comparan sus requisitos de experiencia
+    y escolaridad del catálogo, no el género de la persona ni del perfil.
+    La vinculación continúa siendo una acción explícita con sus validaciones.
+    """
+    row_rq = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
+    id_perfil = row_rq["IdPerfilRQ"]
+    id_empresa = row_rq["IdEmpresaContratante"]
+    termino = search.strip()
+    respuesta = {
+        "IdRQOperaciones": id_rq_operaciones,
+        "IdPerfilRQ": id_perfil,
+        "solo_perfil": solo_perfil,
+        "limit": limit,
+        "offset": offset,
+        "has_more": False,
+        "data": [],
+    }
+
+    if (
+        row_rq["EstadoRQ"] in {"CANCELADO", "CERRADO", "CUBIERTA"}
+        or row_rq["EstadoCasoRRLL"] == "CANCELADO"
+    ):
+        return {**respuesta, "motivo": "RQ_NO_GESTIONABLE"}
+
+    if id_empresa is None or not db.execute(
+        text('SELECT 1 FROM public."EmpresaContratante" WHERE "IdEmpresaContratante" = :id AND "Activo" = TRUE'),
+        {"id": id_empresa},
+    ).first():
+        return {**respuesta, "motivo": "SIN_EMPRESA"}
+
+    activos = db.execute(
+        text("""
+            SELECT COUNT(*)
+            FROM public."RQCandidato"
+            WHERE "IdRQOperaciones" = :id_rq
+              AND COALESCE("Activo", TRUE) = TRUE
+        """),
+        {"id_rq": id_rq_operaciones},
+    ).scalar() or 0
+    if int(activos) >= int(row_rq["CantidadSolicitada"] or 1):
+        return {**respuesta, "motivo": "SIN_CUPOS"}
+
+    if solo_perfil and id_perfil is None:
+        return {**respuesta, "motivo": "SIN_PERFIL"}
+
+    # Evitar listar masivamente perfiles no relacionados en la búsqueda manual.
+    if not solo_perfil and len(termino) < 2:
+        return {**respuesta, "motivo": "BUSQUEDA_CORTA"}
+
+    filas = db.execute(
+        text(r"""
+            WITH perfiles_tecnicos AS (
+                SELECT p."IdPerfilRQ", p."CodigoPerfil", p."DescripcionPerfil",
+                       NULLIF(TRIM(REGEXP_REPLACE(
+                           REGEXP_REPLACE(LOWER(COALESCE(p."DescripcionPerfil", '')),
+                               '\moperari[oa]s?\M(?:[[:space:]]*\([oa]\)|/[oa])?',
+                               'operario', 'g'),
+                           '[[:space:]]+', ' ', 'g')), '') AS descripcion_tecnica,
+                       NULLIF(TRIM(REGEXP_REPLACE(
+                           LOWER(COALESCE(CAST(p."NivelEscolaridad" AS TEXT), '')),
+                           '[[:space:]]+', ' ', 'g')), '') AS escolaridad_tecnica
+                FROM public."PerfilRQ" p
+                WHERE COALESCE(p."Activo", TRUE) = TRUE
+            ),
+            candidatos AS (
+                SELECT rp."IdRegistroPersonal", rp."Nombres", rp."Apellidos",
+                       rp."NumeroIdentificacion", rp."IdEstadoProceso",
+                       ep."Nombre" AS "EstadoProceso",
+                       cargo."NombreCargo",
+                       perfil."IdPerfilRQ", perfil."CodigoPerfil", perfil."DescripcionPerfil",
+                       COALESCE(
+                           objetivo.descripcion_tecnica IS NOT NULL
+                           AND perfil.descripcion_tecnica = objetivo.descripcion_tecnica
+                           AND perfil.escolaridad_tecnica IS NOT DISTINCT FROM objetivo.escolaridad_tecnica,
+                           FALSE
+                       ) AS "PerfilCompatible"
+                FROM public."RegistroPersonal" rp
+                LEFT JOIN public."EstadoProceso" ep
+                    ON ep."IdEstadoProceso" = rp."IdEstadoProceso"
+                LEFT JOIN LATERAL (
+                    SELECT ap."IdPerfilRQ"
+                    FROM public."AsignacionPerfilZonaSeleccion" ap
+                    WHERE ap."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                    ORDER BY ap."IdAsignacionPerfilZonaSeleccion" DESC
+                    LIMIT 1
+                ) asignacion ON TRUE
+                LEFT JOIN perfiles_tecnicos perfil
+                    ON perfil."IdPerfilRQ" = asignacion."IdPerfilRQ"
+                LEFT JOIN perfiles_tecnicos objetivo
+                    ON objetivo."IdPerfilRQ" = :id_perfil
+                LEFT JOIN LATERAL (
+                    SELECT ca."NombreCargo"
+                    FROM public."AsignacionCargoCliente" acc
+                    JOIN public."Cargo" ca ON ca."IdCargo" = acc."IdCargo"
+                    WHERE acc."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                    ORDER BY acc."FechaActualizacion" DESC NULLS LAST,
+                             acc."FechaCreacion" DESC NULLS LAST,
+                             acc."IdCargo" DESC
+                    LIMIT 1
+                ) cargo ON TRUE
+                WHERE rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 26)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public."RQCandidato" rc
+                      JOIN public."RQOperaciones" rq_v
+                        ON rq_v."IdRQOperaciones" = rc."IdRQOperaciones"
+                      WHERE rc."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                        AND COALESCE(rc."Activo", TRUE) = TRUE
+                        AND (
+                            rc."IdRQOperaciones" = :id_rq
+                            OR COALESCE(rq_v."Activo", TRUE) = TRUE
+                        )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public."VinculacionLaboral" vl
+                      WHERE vl."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                        AND (
+                            vl."EstadoVinculacion" = 'ACTIVO'
+                            OR (
+                                vl."EstadoVinculacion" = 'EN_PROCESO'
+                                AND vl."IdEmpresaContratante" IS NOT NULL
+                                AND vl."IdEmpresaContratante" <> :id_empresa
+                            )
+                        )
+                  )
+                  AND (
+                      :termino = ''
+                      OR STRPOS(
+                          LOWER(CONCAT_WS(' ', rp."Nombres", rp."Apellidos", rp."NumeroIdentificacion")),
+                          LOWER(:termino)
+                      ) > 0
+                  )
+            )
+            SELECT *
+            FROM candidatos
+            WHERE (NOT :solo_perfil OR "PerfilCompatible")
+            ORDER BY LOWER(COALESCE("Nombres", '')),
+                     LOWER(COALESCE("Apellidos", '')),
+                     "IdRegistroPersonal"
+            LIMIT :limite OFFSET :offset
+        """),
+        {
+            "id_rq": id_rq_operaciones,
+            "id_perfil": id_perfil,
+            "id_empresa": id_empresa,
+            "termino": termino,
+            "solo_perfil": solo_perfil,
+            "limite": limit + 1,
+            "offset": offset,
+        },
+    ).mappings().all()
+
+    respuesta["data"] = [dict(fila) for fila in filas[:limit]]
+    respuesta["has_more"] = len(filas) > limit
+    return respuesta
+
 
 @router.post("/{id_rq_operaciones}/candidatos")
 def vincular_candidato_rq(
