@@ -171,31 +171,50 @@ class FormacionSeleccionUpdate(BaseModel):
     EstudiaActualmente: Optional[Union[bool, str]] = None
     IdTipoEstadoFormacion: Optional[int] = None
     ContextoAcademicoSeleccion: str
-    IdVinculacionLaboral: int = Field(gt=0)
+    IdVinculacionLaboral: Optional[int] = Field(default=None, gt=0)
 
     class Config:
         extra = "forbid"
 
 
 def _ciclo_seleccion(db: Session, id_registro: int, bloquear: bool = False):
-    if bloquear:
-        registro = db.execute(text("""
-            SELECT 1 FROM public."RegistroPersonal"
-            WHERE "IdRegistroPersonal" = :id FOR UPDATE
-        """), {"id": id_registro}).first()
-        if not registro:
-            raise HTTPException(status_code=404, detail="Aspirante no encontrado")
-    sql = """
-        SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion"
-        FROM public."VinculacionLaboral"
+    # La misma fila de RegistroPersonal serializa guardados y asignación de empresa.
+    persona = db.execute(text("""
+        SELECT "FechaIngresoHistorica" FROM public."RegistroPersonal"
         WHERE "IdRegistroPersonal" = :id
-          AND "EstadoVinculacion" = 'EN_PROCESO'
-        ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
-        LIMIT 1
-    """
-    if bloquear:
-        sql += " FOR UPDATE"
-    return db.execute(text(sql), {"id": id_registro}).mappings().first()
+    """ + (" FOR UPDATE" if bloquear else "")), {"id": id_registro}).mappings().first()
+    if persona is None:
+        raise HTTPException(404, "Aspirante no encontrado")
+    ciclos = db.execute(text("""
+        SELECT "IdVinculacionLaboral", "EstadoVinculacion", "ContextoAcademicoSeleccion"
+        FROM public."VinculacionLaboral" WHERE "IdRegistroPersonal" = :id
+    """ + (" FOR UPDATE" if bloquear else "")), {"id": id_registro}).mappings().all()
+    abiertos = [c for c in ciclos if c["EstadoVinculacion"] in ("EN_PROCESO", "ACTIVO")]
+    if len(abiertos) > 1:
+        raise HTTPException(409, "Existe más de una vinculación abierta.")
+    if abiertos and abiertos[0]["EstadoVinculacion"] == "EN_PROCESO":
+        return {"IdVinculacionLaboral": abiertos[0]["IdVinculacionLaboral"],
+                "ContextoAcademicoSeleccion": abiertos[0]["ContextoAcademicoSeleccion"]}
+    historico = bool(ciclos) or persona["FechaIngresoHistorica"] is not None or db.execute(text("""
+        SELECT EXISTS (SELECT 1 FROM public."ContratacionBasica" WHERE "IdRegistroPersonal" = :id)
+            OR EXISTS (SELECT 1 FROM public."RetiroLaboral" WHERE "IdRegistroPersonal" = :id)
+    """), {"id": id_registro}).scalar()
+    if historico:
+        if bloquear:
+            raise HTTPException(409, "Inicie el ciclo laboral correspondiente antes de guardar.")
+        return {"IdVinculacionLaboral": None, "ContextoAcademicoSeleccion": None}
+    # Borrador neutral: separado de la descripción original del aspirante.
+    filas = db.execute(text("""
+        SELECT "ContextoAcademicoSeleccion" FROM public."DatosSeleccion"
+        WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" IS NULL
+        LIMIT 2
+    """ + (" FOR UPDATE" if bloquear else "")), {"id": id_registro}).mappings().all()
+    if len(filas) > 1:
+        raise HTTPException(409, "Existen datos de selección duplicados. Solicite revisión.")
+    if bloquear and not filas:
+        raise HTTPException(409, "Guarde primero los Datos Personales de Selección.")
+    return {"IdVinculacionLaboral": None,
+            "ContextoAcademicoSeleccion": filas[0]["ContextoAcademicoSeleccion"] if filas else None}
 
 
 @router.get("/{id_registro_personal}/formacion-educacion/seleccion")
@@ -222,7 +241,7 @@ def guardar_formacion_seleccion(
         raise HTTPException(status_code=422, detail="La descripción académica de Selección es obligatoria.")
     try:
         ciclo = _ciclo_seleccion(db, id_registro_personal, bloquear=True)
-        if not ciclo or ciclo["IdVinculacionLaboral"] != payload.IdVinculacionLaboral:
+        if ciclo["IdVinculacionLaboral"] != payload.IdVinculacionLaboral:
             raise HTTPException(status_code=409, detail="No coincide el ciclo laboral abierto. Verifique la empresa y vuelva a abrir el candidato.")
         usuario = str(current.get("email") or current.get("sub") or "seleccion")[:100]
         row = db.execute(text(SQL_UPDATE), {
@@ -233,11 +252,21 @@ def guardar_formacion_seleccion(
             "id_tipo_estado_formacion": payload.IdTipoEstadoFormacion,
             "usuario_actualizacion": usuario,
         }).mappings().first()
-        db.execute(text("""
-            UPDATE public."VinculacionLaboral"
-            SET "ContextoAcademicoSeleccion" = :contexto
-            WHERE "IdVinculacionLaboral" = :ciclo
-        """), {"contexto": contexto, "ciclo": payload.IdVinculacionLaboral})
+        if row is None:
+            raise HTTPException(404, "Aspirante no encontrado")
+        if payload.IdVinculacionLaboral is None:
+            cambio = db.execute(text("""
+                UPDATE public."DatosSeleccion" SET "ContextoAcademicoSeleccion" = :contexto
+                WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" IS NULL
+            """), {"contexto": contexto, "id": id_registro_personal})
+        else:
+            cambio = db.execute(text("""
+                UPDATE public."VinculacionLaboral" SET "ContextoAcademicoSeleccion" = :contexto
+                WHERE "IdVinculacionLaboral" = :ciclo AND "IdRegistroPersonal" = :id
+                  AND "EstadoVinculacion" = 'EN_PROCESO'
+            """), {"contexto": contexto, "ciclo": payload.IdVinculacionLaboral, "id": id_registro_personal})
+        if cambio.rowcount != 1:
+            raise HTTPException(409, "No fue posible identificar un único registro de selección.")
         resultado = _row_to_out(row)
         resultado.update(ContextoAcademicoSeleccion=contexto, IdVinculacionLaboral=payload.IdVinculacionLaboral)
         db.commit()

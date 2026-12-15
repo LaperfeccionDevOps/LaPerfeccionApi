@@ -80,14 +80,6 @@ TURNOS_RQ = {
     "ROTATIVO",
 }
 
-IDS_CIUDADES_RQ_PERSONAL_NUEVO = {
-    10,   # Bogotá D.C.
-    14,   # Cajica
-    29,   # Facatativa
-    33,   # Funza
-    62,   # Mosquera
-    103,  # Tocancipa
-}
 TIPO_DOCUMENTO_RQ_CARTA_RETIRO = "CARTA_RETIRO"
 
 
@@ -3401,8 +3393,12 @@ def _validar_ciudad_rq_personal_nuevo(db: Session, id_ciudad: int):
                 c."IdCiudad",
                 c."Nombre" AS "NombreCiudad"
             FROM public."Ciudad" c
+            INNER JOIN public."CiudadRQPersonalNuevo" crq
+                ON crq."IdCiudad" = c."IdCiudad"
             WHERE c."IdCiudad" = :id_ciudad
               AND COALESCE(c."Estado", true) = true
+              AND crq."Activo" = true
+              AND TRIM(COALESCE(c."Nombre", '')) <> ''
             LIMIT 1;
         """),
         {"id_ciudad": id_ciudad},
@@ -3411,16 +3407,7 @@ def _validar_ciudad_rq_personal_nuevo(db: Session, id_ciudad: int):
     if not row:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La ciudad seleccionada no existe o está inactiva.",
-        )
-
-    if int(row["IdCiudad"]) not in IDS_CIUDADES_RQ_PERSONAL_NUEVO:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "La ciudad seleccionada no está habilitada para RQ de personal nuevo. "
-                "Seleccione una ciudad disponible o utilice la opción OTRO."
-            ),
+            detail="La ciudad seleccionada no existe, está inactiva o no está habilitada para RQ de personal nuevo.",
         )
 
     return row
@@ -3567,7 +3554,10 @@ def obtener_catalogos_rq_personal_nuevo(
             FROM public."Ciudad" c
             WHERE COALESCE(c."Estado", true) = true
               AND TRIM(COALESCE(c."Nombre", '')) <> ''
-              AND c."IdCiudad" IN (10, 14, 29, 33, 62, 103)
+              AND EXISTS (
+                  SELECT 1 FROM public."CiudadRQPersonalNuevo" crq
+                  WHERE crq."IdCiudad" = c."IdCiudad" AND crq."Activo" = true
+              )
             ORDER BY c."Nombre" ASC;
         """)
     ).mappings().all()
@@ -3629,7 +3619,6 @@ def obtener_catalogos_rq_personal_nuevo(
                 for row in motivos
                 if bool(row["ActivoCatalogo"])
             ],
-            "Turnos": sorted(TURNOS_RQ),
         },
     }
 
@@ -3643,7 +3632,7 @@ def crear_rq_personal_nuevo(
     IdCiudad: str | None = Form(None),
     CiudadOtra: str | None = Form(None),
     IdTipoContrato: int = Form(...),
-    Turno: str = Form(...),
+    DuracionContratoMeses: int | None = Form(None),
     IdMotivoVacanteRQ: int = Form(...),
     CantidadSolicitada: int = Form(...),
     IdEmpresaContratante: int = Form(...),
@@ -3667,7 +3656,7 @@ def crear_rq_personal_nuevo(
                 detail="La cantidad solicitada debe ser mayor que cero.",
             )
 
-        turno = _normalizar_opcion(Turno, "Turno", TURNOS_RQ)
+        turno = None  # El horario no aplica a nuevas requisiciones de personal.
         observacion_cliente = _normalizar_texto_opcional(ObservacionCliente)
 
         cliente = _validar_cliente(db, IdCliente)
@@ -3730,6 +3719,10 @@ def crear_rq_personal_nuevo(
             db,
             IdTipoContrato,
         )
+        if IdTipoContrato == 2 and DuracionContratoMeses not in (2, 4, 6, 12):
+            raise HTTPException(400, "Seleccione una duración de 2, 4, 6 o 12 meses.")
+        if IdTipoContrato != 2 and DuracionContratoMeses is not None:
+            raise HTTPException(400, "La duración solo aplica a término fijo.")
         motivo = _validar_motivo_vacante_rq_personal_nuevo(
             db,
             IdMotivoVacanteRQ,
@@ -3767,6 +3760,7 @@ def crear_rq_personal_nuevo(
                     "FechaEnvioSeleccion",
                     "IdCiudad",
                     "IdTipoContrato",
+                    "DuracionContratoMeses",
                     "CargoAprobadoPlanta",
                     "IdMotivoVacanteRQ",
                     "IdEmpresaContratante"
@@ -3801,6 +3795,7 @@ def crear_rq_personal_nuevo(
                     CURRENT_TIMESTAMP,
                     :id_ciudad,
                     :id_tipo_contrato,
+                    :duracion_contrato_meses,
                     :cargo_aprobado_planta,
                     :id_motivo_vacante_rq,
                     :id_empresa_contratante
@@ -3819,6 +3814,7 @@ def crear_rq_personal_nuevo(
                 "cantidad_solicitada": CantidadSolicitada,
                 "id_ciudad": id_ciudad_guardar,
                 "id_tipo_contrato": IdTipoContrato,
+                "duracion_contrato_meses": DuracionContratoMeses,
                 "cargo_aprobado_planta": CargoAprobadoPlanta,
                 "id_motivo_vacante_rq": IdMotivoVacanteRQ,
                 "id_empresa_contratante": IdEmpresaContratante,
@@ -3842,6 +3838,7 @@ def crear_rq_personal_nuevo(
                 "IdCiudad": id_ciudad_guardar,
                 "NombreCiudad": nombre_ciudad_guardar,
                 "IdTipoContrato": int(IdTipoContrato),
+                "DuracionContratoMeses": DuracionContratoMeses,
                 "TipoContrato": tipo_contrato["Descripcion"],
                 "CargoAprobadoPlanta": bool(CargoAprobadoPlanta),
                 "Turno": turno,

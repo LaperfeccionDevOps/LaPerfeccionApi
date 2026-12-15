@@ -238,6 +238,21 @@ def actualizar_registro_personal(
     return {"message": "Registro actualizado correctamente", "idRegistroPersonal": id_registro}
 
 
+@router.get("/aspirantes/perfiles-seleccion")
+def listar_perfiles_filtro_seleccion(
+    db: Session = Depends(get_db),
+    current=Depends(require_listado_aspirantes_seleccion),
+):
+    rows = db.execute(text("""
+        SELECT "IdPerfilRQ", "CodigoPerfil", "DescripcionPerfil", "Genero",
+               "NivelEscolaridad", "Observaciones"
+        FROM public."PerfilRQ"
+        WHERE COALESCE("Activo", TRUE) = TRUE
+        ORDER BY "IdPerfilRQ"
+    """)).mappings().all()
+    return {"data": [dict(row) for row in rows]}
+
+
 @router.get("/aspirantes")
 def listar_aspirantes(
     db: Session = Depends(get_db),
@@ -248,6 +263,7 @@ def listar_aspirantes(
     limit: int | None = Query(None, ge=1, le=500),
     offset: int = Query(0, ge=0),
     paginado_seleccion: bool = Query(False),
+    id_perfil_rq: int | None = Query(None, gt=0),
     listado_contratacion: bool = Query(False),
     paginado_contratacion: bool = Query(False),
     empresa_contratacion: str | None = Query(None),
@@ -379,6 +395,27 @@ def listar_aspirantes(
         """
 
         params = {}
+
+        # Perfil y zona son atributos de Selección, independientes del ciclo laboral.
+        if paginado_seleccion:
+            sql = sql.replace('SELECT DISTINCT', '''SELECT DISTINCT
+                APZS."IdPerfilRQ" AS "IdPerfilRQ",
+                PRQ."CodigoPerfil" AS "CodigoPerfil",
+                PRQ."DescripcionPerfil" AS "DescripcionPerfil",
+                ZS."NombreZona" AS "NombreZona",''', 1)
+            sql = sql.replace('WHERE 1=1', '''LEFT JOIN LATERAL (
+                SELECT a."IdPerfilRQ", a."IdZonaSeleccion"
+                FROM public."AsignacionPerfilZonaSeleccion" a
+                WHERE a."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                ORDER BY a."IdAsignacionPerfilZonaSeleccion" DESC
+                LIMIT 1
+            ) APZS ON TRUE
+            LEFT JOIN public."PerfilRQ" PRQ ON PRQ."IdPerfilRQ" = APZS."IdPerfilRQ"
+            LEFT JOIN public."TipoZonaSeleccion" ZS ON ZS."IdZonaSeleccion" = APZS."IdZonaSeleccion"
+            WHERE 1=1''', 1)
+            if id_perfil_rq is not None:
+                sql += ' AND APZS."IdPerfilRQ" = :id_perfil_rq'
+                params["id_perfil_rq"] = id_perfil_rq
 
         # Modo optativo: conserva la respuesta tradicional para otros módulos.
         if paginado_seleccion:
@@ -558,6 +595,50 @@ def obtener_registro_personal(
     if not referencias:
         raise HTTPException(status_code=404, detail="No se encontraron registros de aspirante para ese ID")
     return referencias
+
+
+@router.post("/aspirantes/{id_registro}/sincronizar-seleccion")
+def sincronizar_seleccion_aspirante(
+    id_registro: int,
+    db: Session = Depends(get_db),
+    current=Depends(require_roles_ids(
+        ROL_SUPER_ADMIN, ROL_SELECCION, ROL_TALENTO_HUMANO,
+        ROL_DESARROLLADOR, ROL_CONTRATACION,
+    )),
+):
+    """Regulariza el primer ingreso cuando la empresa fue asignada por SQL."""
+    try:
+        persona = db.execute(text("""
+            SELECT "IdEstadoProceso" FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :id FOR UPDATE
+        """), {"id": id_registro}).first()
+        if not persona:
+            raise HTTPException(404, "Aspirante no encontrado")
+        if persona[0] not in (18, 19, 20, 21, 22, 24, 26, 27, 28, 34):
+            return {"ok": True, "aplica": False}
+        ciclos = db.execute(text("""
+            SELECT "IdVinculacionLaboral", "IdEmpresaContratante",
+                   "NumeroCiclo", "TipoVinculacion", "EstadoVinculacion"
+            FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id FOR UPDATE
+        """), {"id": id_registro}).mappings().all()
+        if len(ciclos) != 1:
+            return {"ok": True, "aplica": False}
+        ciclo = ciclos[0]
+        if (ciclo["NumeroCiclo"] != 1 or ciclo["TipoVinculacion"] != "NUEVO"
+                or ciclo["EstadoVinculacion"] != "EN_PROCESO"
+                or ciclo["IdEmpresaContratante"] not in (1, 2)):
+            return {"ok": True, "aplica": False}
+        from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+        _actualizar_logos_documentos_primer_ciclo(
+            db, id_registro, int(ciclo["IdVinculacionLaboral"]),
+            int(ciclo["IdEmpresaContratante"]),
+        )
+        db.commit()
+        return {"ok": True}
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.post("/aspirantes/{id_registro}/empresa-contratante")
@@ -786,6 +867,13 @@ def asignar_empresa_contratante_aspirante(
             ]
             creada = True
             empresa_asignada = True
+
+        if empresa_asignada and numero_ciclo == 1 and tipo_vinculacion == "NUEVO" and estado_vinculacion == "EN_PROCESO":
+            # Importacion local: reutilizar la misma transaccion y protecciones de RQ.
+            from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+            _actualizar_logos_documentos_primer_ciclo(
+                db, id_registro, id_vinculacion, int(payload.IdEmpresaContratante)
+            )
 
         db.commit()
 
@@ -1068,6 +1156,81 @@ def actualizar_estado_aspirante(
                     ),
                 )
 
+        # Intervención 15: durante Selección la empresa es opcional.
+        # Solo al pasar a Contratación se exige un ciclo EN_PROCESO con
+        # empresa contratante activa, ANTES de validar sus contextos.
+        resultado_vinculacion_rq = None
+        if nuevo_estado == 24:
+            # Conserva el respaldo existente de RQ con empresa inequívoca,
+            # dentro de la misma transacción; no crea ciclos sobre históricos.
+            if estado_anterior not in (25, 30, 31, 32, 33, 35):
+                resultado_vinculacion_rq = _asegurar_vinculacion_nueva_desde_rq(
+                    db, id_registro, usuario_movimiento
+                )
+
+            ciclos_abiertos = db.execute(text("""
+                SELECT vl."IdVinculacionLaboral", vl."NumeroCiclo",
+                       vl."TipoVinculacion", vl."EstadoVinculacion",
+                       vl."IdEmpresaContratante",
+                       COALESCE(ec."Activo", FALSE) AS "EmpresaActiva"
+                FROM public."VinculacionLaboral" vl
+                LEFT JOIN public."EmpresaContratante" ec
+                    ON ec."IdEmpresaContratante" = vl."IdEmpresaContratante"
+                WHERE vl."IdRegistroPersonal" = :id
+                  AND vl."EstadoVinculacion" IN ('EN_PROCESO', 'ACTIVO')
+                ORDER BY vl."NumeroCiclo" DESC NULLS LAST,
+                         vl."IdVinculacionLaboral" DESC
+                LIMIT 2 FOR UPDATE OF vl
+            """), {"id": id_registro}).mappings().all()
+
+            if len(ciclos_abiertos) > 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Existe más de una vinculación abierta. Revise el ciclo laboral antes de avanzar a Contratación.",
+                )
+
+            vinculacion_actual = ciclos_abiertos[0] if ciclos_abiertos else None
+            if not vinculacion_actual:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="El candidato no tiene una vinculación laboral. Asigne la empresa contratante.",
+                )
+
+            if not vinculacion_actual["IdEmpresaContratante"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="La vinculación laboral no tiene empresa contratante asignada.",
+                )
+
+            if not vinculacion_actual["EmpresaActiva"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="La empresa contratante asignada no está activa.",
+                )
+
+            if vinculacion_actual["EstadoVinculacion"] != "EN_PROCESO":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="No existe un ciclo laboral EN_PROCESO para esta Selección. Revise la vinculación antes de avanzar a Contratación.",
+                )
+
+            # Si el respaldo RQ creó el primer ciclo o le asignó empresa,
+            # reutiliza la misma sincronización de la asignación manual.
+            # Nunca se ejecuta sobre un reintegro o sobre un ciclo histórico.
+            if (
+                (resultado_vinculacion_rq or {}).get("accion") in (
+                    "CICLO_CREADO_DESDE_RQ", "EMPRESA_ASIGNADA_A_CICLO_ABIERTO"
+                )
+                and vinculacion_actual["NumeroCiclo"] == 1
+                and vinculacion_actual["TipoVinculacion"] == "NUEVO"
+            ):
+                from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+                _actualizar_logos_documentos_primer_ciclo(
+                    db, id_registro,
+                    int(vinculacion_actual["IdVinculacionLaboral"]),
+                    int(vinculacion_actual["IdEmpresaContratante"]),
+                )
+
         # QA: entrevista obligatoria para entrar al estado 24.
         # Se conserva la entrevista cuando el mismo proceso vuelve desde Contratación.
         # En reintegros, no se acepta una entrevista de un ciclo laboral anterior.
@@ -1087,15 +1250,6 @@ def actualizar_estado_aspirante(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail='No se puede verificar la entrevista del aspirante.',
                 )
-
-            vinculacion_actual = db.execute(text("""
-                SELECT "IdVinculacionLaboral", "NumeroCiclo"
-                FROM public."VinculacionLaboral"
-                WHERE "IdRegistroPersonal" = :id
-                  AND "EstadoVinculacion" IN ('EN_PROCESO', 'ACTIVO')
-                ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
-                LIMIT 1
-            """), {"id": id_registro}).mappings().first()
 
             condiciones_fk = ' OR '.join(f'"{col}" = :id' for col in fk_entrevista)
             parametros_entrevista = {"id": id_registro}
@@ -1127,11 +1281,16 @@ def actualizar_estado_aspirante(
                 SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion", "ContextoLaboralSeleccion"
                 FROM public."VinculacionLaboral"
                 WHERE "IdRegistroPersonal" = :id
+                  AND "IdVinculacionLaboral" = :ciclo
                   AND "EstadoVinculacion" = 'EN_PROCESO'
-                ORDER BY "NumeroCiclo" DESC NULLS LAST, "IdVinculacionLaboral" DESC
                 LIMIT 1 FOR UPDATE
-            """), {"id": id_registro}).mappings().first()
-            contexto = (contexto_actual["ContextoAcademicoSeleccion"] or "").strip() if contexto_actual else ""
+            """), {"id": id_registro, "ciclo": vinculacion_actual["IdVinculacionLaboral"]}).mappings().first()
+            if not contexto_actual:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="El ciclo laboral actual cambió. Vuelva a abrir el candidato.",
+                )
+            contexto = (contexto_actual["ContextoAcademicoSeleccion"] or "").strip()
             if not contexto:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -1271,15 +1430,6 @@ def actualizar_estado_aspirante(
                     f"El registro se encuentra en un estado protegido "
                     f"({estado_anterior}) y no puede regresar al flujo de Selección."
                 ),
-            )
-
-        # Respaldo: si el aspirante tiene una RQ REEMPLAZO o PERSONAL_NUEVO con
-        # empresa inequívoca, el ciclo debe existir antes de Contratación.
-        # No afecta estados de retiro ni convierte históricos en NUEVO.
-        resultado_vinculacion_rq = None
-        if nuevo_estado == 24 and estado_anterior not in (25, 30, 31, 32, 33, 35):
-            resultado_vinculacion_rq = _asegurar_vinculacion_nueva_desde_rq(
-                db, id_registro, usuario_movimiento
             )
 
         db.execute(

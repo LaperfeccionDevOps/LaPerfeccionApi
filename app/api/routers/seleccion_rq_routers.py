@@ -361,6 +361,7 @@ CONSULTA_BASE_RQ_SELECCION = """
         rq."Ciudad",
         rq."IdCiudad",
         rq."IdTipoContrato",
+        rq."DuracionContratoMeses",
         rq."CargoAprobadoPlanta",
         rq."Turno",
         rq."MotivoVacante",
@@ -700,6 +701,7 @@ def _serializar_rq_seleccion(db: Session, row, incluir_candidatos: bool = True) 
         "IdCiudad": int(row["IdCiudad"]) if row["IdCiudad"] is not None else None,
         "Ciudad": row["NombreCiudadFinal"],
         "IdTipoContrato": int(row["IdTipoContrato"]) if row["IdTipoContrato"] is not None else None,
+        "DuracionContratoMeses": row["DuracionContratoMeses"],
         "TipoContrato": row["TipoContrato"],
         "CargoAprobadoPlanta": row["CargoAprobadoPlanta"],
         "Turno": row["Turno"],
@@ -788,6 +790,65 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
     '''), params).first()
     if not permitido:
         return
+    duplicados = db.execute(text('''
+        SELECT d."IdTipoDocumentacion"
+        FROM public."RelacionTipoDocumentacion" r
+        JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
+        WHERE r."IdRegistroPersonal" = :persona
+          AND (r."IdVinculacionLaboral" IS NULL OR r."IdVinculacionLaboral" = :ciclo)
+          AND d."IdTipoDocumentacion" IN (67, 68, 73)
+        GROUP BY d."IdTipoDocumentacion" HAVING COUNT(*) > 1
+    '''), params).first()
+    if duplicados:
+        raise HTTPException(409, "Documentos de Seleccion duplicados; requiere revision.")
+    # Adoptar únicamente un borrador inequívoco de DatosSeleccion.
+    # El guard anterior excluye reintegros, migrados e históricos.
+    datos = db.execute(text('''
+        SELECT "IdDatosSeleccion", "IdVinculacionLaboral",
+               "ContextoAcademicoSeleccion", "ContextoLaboralSeleccion"
+        FROM public."DatosSeleccion"
+        WHERE "IdRegistroPersonal" = :persona
+        ORDER BY "IdDatosSeleccion" FOR UPDATE
+    '''), params).mappings().all()
+    neutros = [d for d in datos if d["IdVinculacionLaboral"] is None]
+    if neutros:
+        if len(datos) != 1:
+            raise HTTPException(409, "Datos de Seleccion ambiguos; requiere revision antes de asociar el ciclo.")
+        db.execute(text('''
+            UPDATE public."VinculacionLaboral"
+            SET "ContextoAcademicoSeleccion" = COALESCE(
+                    NULLIF(BTRIM("ContextoAcademicoSeleccion"), ''), :academico),
+                "ContextoLaboralSeleccion" = COALESCE(
+                    NULLIF(BTRIM("ContextoLaboralSeleccion"), ''), :laboral)
+            WHERE "IdVinculacionLaboral" = :ciclo
+              AND "IdRegistroPersonal" = :persona
+        '''), {**params, "academico": neutros[0]["ContextoAcademicoSeleccion"],
+                         "laboral": neutros[0]["ContextoLaboralSeleccion"]})
+        db.execute(text('''
+            UPDATE public."DatosSeleccion"
+            SET "IdVinculacionLaboral" = :ciclo
+            WHERE "IdDatosSeleccion" = :dato
+              AND "IdRegistroPersonal" = :persona
+              AND "IdVinculacionLaboral" IS NULL
+        '''), {**params, "dato": neutros[0]["IdDatosSeleccion"]})
+    # Asociar datos previos solo al primer ciclo NUEVO sin antecedentes.
+    # Los registros dependientes conservan sus identificadores originales.
+    for tabla in ("EntrevistaCandidato", "ExperienciaLaboral", "Referencia"):
+        db.execute(text(f'''
+            UPDATE public."{tabla}"
+            SET "IdVinculacionLaboral" = :ciclo
+            WHERE "IdRegistroPersonal" = :persona
+              AND "IdVinculacionLaboral" IS NULL
+        '''), params)
+    db.execute(text('''
+        UPDATE public."RelacionTipoDocumentacion" r
+        SET "IdVinculacionLaboral" = :ciclo
+        FROM public."Documentos" d
+        WHERE d."IdDocumento" = r."IdDocumento"
+          AND r."IdRegistroPersonal" = :persona
+          AND r."IdVinculacionLaboral" IS NULL
+          AND d."IdTipoDocumentacion" IN (67, 68, 73)
+    '''), params)
     docs = db.execute(text('''
         SELECT d."IdDocumento", d."IdTipoDocumentacion", d."DocumentoCargado"
         FROM public."RelacionTipoDocumentacion" r
@@ -824,8 +885,16 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                 raise ValueError("PDF cifrado o vacio")
             if any(f.get("/FT") == "/Sig" for f in (lector.get_fields() or {}).values()):
                 raise ValueError("PDF con firma digital; requiere tratamiento especial")
+            marca_empresa = (lector.metadata or {}).get("/ALPSeleccionEmpresa")
+            if marca_empresa == str(id_empresa):
+                continue
             if lector.attachments:
-                raise ValueError("PDF con adjuntos previos; requiere revision")
+                # Los PDF producidos por la version anterior ya tienen logo.
+                # No superponer otro ni modificar adjuntos desconocidos.
+                if (not marca_empresa and
+                        set(lector.attachments.keys()) == {"original_sin_modificar.pdf"}):
+                    continue
+                raise ValueError("PDF con adjuntos previos o empresa diferente; requiere revision")
             escritor = PdfWriter()
             for pagina in lector.pages:
                 anotaciones = pagina.get("/Annots")
@@ -872,6 +941,7 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                 lienzo.save()
                 capa.seek(0)
                 destino.merge_page(PdfReader(capa).pages[0])
+            escritor.add_metadata({"/ALPSeleccionEmpresa": str(id_empresa)})
             escritor.add_attachment("original_sin_modificar.pdf", original)
             salida = BytesIO()
             escritor.write(salida)
@@ -993,6 +1063,15 @@ def _asegurar_vinculacion_inicial_rq(
                 accion = "EMPRESA_ASIGNADA_A_CICLO_ABIERTO"
             else:
                 accion = "CICLO_ABIERTO_EXISTENTE"
+            if tipo_rq == "PERSONAL_NUEVO" and rq["DuracionContratoMeses"] is not None:
+                db.execute(text("""
+                    UPDATE public."VinculacionLaboral"
+                    SET "IdTipoContrato" = :tipo, "DuracionContratoMeses" = :meses,
+                        "FechaActualizacion" = NOW(), "UsuarioActualizacion" = :usuario
+                    WHERE "IdVinculacionLaboral" = :id AND "EstadoVinculacion" = 'EN_PROCESO'
+                      AND "TipoVinculacion" = 'NUEVO' AND "FechaIngreso" IS NULL
+                """), {"tipo": rq["IdTipoContrato"], "meses": rq["DuracionContratoMeses"],
+                       "usuario": usuario, "id": id_vinculacion})
             return {"accion": accion, "IdVinculacionLaboral": id_vinculacion}
 
         if estado == "ACTIVO":
@@ -1042,14 +1121,14 @@ def _asegurar_vinculacion_inicial_rq(
                 "IdRegistroPersonal", "NumeroCiclo", "TipoVinculacion",
                 "EstadoVinculacion", "FechaInicioProceso", "FechaIngreso",
                 "FechaRetiro", "IdCargo", "IdCliente", "Salario",
-                "IdTipoContrato", "FechaCreacion", "FechaActualizacion",
+                "IdTipoContrato", "DuracionContratoMeses", "FechaCreacion", "FechaActualizacion",
                 "UsuarioActualizacion", "IdEmpresaContratante"
             )
             VALUES
             (
                 :id_registro, 1, 'NUEVO', 'EN_PROCESO', NOW(),
                 NULL, NULL, :id_cargo, :id_cliente, :salario,
-                :id_tipo_contrato, NOW(), NOW(), :usuario, :id_empresa
+                :id_tipo_contrato, :duracion, NOW(), NOW(), :usuario, :id_empresa
             )
             RETURNING "IdVinculacionLaboral";
         """),
@@ -1059,6 +1138,7 @@ def _asegurar_vinculacion_inicial_rq(
             "id_cliente": rq["IdCliente"],
             "salario": salario,
             "id_tipo_contrato": rq["IdTipoContrato"],
+            "duracion": rq["DuracionContratoMeses"],
             "usuario": usuario,
             "id_empresa": id_empresa,
         },
@@ -1588,6 +1668,7 @@ def consultar_empresas_candidatos_rq(
             SELECT rc."IdRegistroPersonal", rc."IdRQOperaciones",
                    rq."IdEmpresaContratante",
                    rq."IdTipoContrato",
+                   rq."DuracionContratoMeses",
                    ec."Codigo" AS "CodigoEmpresaContratante",
                    ec."Nombre" AS "NombreEmpresaContratante"
             FROM public."RQCandidato" rc
@@ -1617,6 +1698,7 @@ def consultar_empresas_candidatos_rq(
             "IdRQOperaciones": int(row["IdRQOperaciones"]),
             "IdEmpresaContratante": int(row["IdEmpresaContratante"]),
             "IdTipoContrato": int(row["IdTipoContrato"]) if row["IdTipoContrato"] is not None else None,
+            "DuracionContratoMeses": row["DuracionContratoMeses"],
             "CodigoEmpresaContratante": row["CodigoEmpresaContratante"],
             "NombreEmpresaContratante": row["NombreEmpresaContratante"],
         }
