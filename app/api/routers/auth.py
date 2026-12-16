@@ -852,6 +852,15 @@ def actualizar_usuario(
     }
 
     for codigo, permiso in permisos_por_codigo.items():
+        # COMERCIAL: solo SuperAdmin administra este permiso adicional.
+        if codigo == "COMERCIAL_LEAD_CREAR":
+            roles_actuales = {
+                str(id_rol)
+                for id_rol in (current.get("roles_ids") or [])
+            }
+            if str(ROL_SUPER_ADMIN) not in roles_actuales:
+                continue
+
         asignacion = asignaciones_por_codigo.get(codigo)
         debe_estar_activo = codigo in permisos_solicitados
 
