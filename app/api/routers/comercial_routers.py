@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import make_msgid
+from html import escape
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -1129,18 +1130,79 @@ def _preparar_mensaje_comercial(db, lead, cotizacion, payload):
         configuracion = _obtener_configuracion_smtp()
     except (ValueError, TypeError, OSError):
         raise HTTPException(503, "El servicio de correo no está configurado.")
-    asunto = "Cotización " + " ".join(cotizacion.NumeroOferta.split())
+    numero_oferta = " ".join(cotizacion.NumeroOferta.split())
+    asunto = "Cotización " + numero_oferta
     mensaje = EmailMessage()
     mensaje["From"] = configuracion["from"]
     mensaje["To"] = destinatario
     mensaje["Subject"] = asunto
     mensaje["Message-ID"] = make_msgid()
     mensaje.set_content(
-        f"Cordial saludo,\n\n"
-        f"Adjuntamos la cotización correspondiente a la oferta {cotizacion.NumeroOferta}.\n"
-        "Quedamos atentos a sus comentarios.\n\n"
-        "Área Comercial\nAseos La Perfección"
+        "ASEOS LA PERFECCIÓN | Área Comercial\n\n"
+        f"Propuesta comercial — {numero_oferta}\n\n"
+        "Cordial saludo,\n\n"
+        "Agradecemos su interés en nuestros servicios y la oportunidad "
+        "de presentar nuestra propuesta comercial.\n\n"
+        "Adjuntamos la documentación correspondiente a nuestra oferta para su revisión.\n\n"
+        f"Número de oferta: {numero_oferta}\n\n"
+        "Quedamos atentos a sus inquietudes y a la oportunidad de acompañarlos "
+        "con nuestros servicios.\n\n"
+        "Cordialmente,\n"
+        "Equipo Comercial\n"
+        "Aseos La Perfección"
     )
+    # Alternativa HTML institucional, compatible con clientes de correo.
+    # No utiliza recursos externos ni incluye datos internos del Lead.
+    oferta_html = escape(numero_oferta)
+    mensaje.add_alternative(f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Propuesta comercial</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f3f5f4;color:#25352f;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+       style="width:100%;background-color:#f3f5f4;">
+  <tr>
+    <td align="center" style="padding:24px 12px;">
+      <!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+             style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #dce5e0;">
+        <tr>
+          <td bgcolor="#084c3e" style="padding:28px 28px 24px;background-color:#084c3e;color:#ffffff;">
+            <p style="margin:0;font-size:24px;font-weight:bold;line-height:1.3;">ASEOS LA PERFECCIÓN</p>
+            <p style="margin:8px 0 0;color:#d1fae5;font-size:15px;line-height:1.5;">Área Comercial</p>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:28px;font-size:15px;line-height:1.65;color:#25352f;">
+            <h1 style="margin:0 0 24px;font-size:21px;font-weight:bold;line-height:1.35;color:#084c3e;overflow-wrap:anywhere;word-break:break-word;">Propuesta comercial — {oferta_html}</h1>
+            <p style="margin:0 0 16px;">Cordial saludo,</p>
+            <p style="margin:0 0 16px;">Agradecemos su interés en nuestros servicios y la oportunidad de presentar nuestra propuesta comercial.</p>
+            <p style="margin:0 0 20px;">Adjuntamos la documentación correspondiente a nuestra oferta para su revisión.</p>
+            <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0"
+                   style="width:100%;background-color:#edf8f2;border:1px solid #d0e6da;">
+              <tr><td style="padding:16px;">
+                <p style="margin:0 0 4px;color:#425c50;font-size:13px;">Número de oferta</p>
+                <p style="margin:0;font-size:17px;color:#084c3e;font-weight:bold;overflow-wrap:anywhere;word-break:break-word;">{oferta_html}</p>
+              </td></tr>
+            </table>
+            <p style="margin:24px 0 20px;">Quedamos atentos a sus inquietudes y a la oportunidad de acompañarlos con nuestros servicios.</p>
+            <p style="margin:0 0 10px;">Cordialmente,</p>
+            <p style="margin:0;font-weight:bold;color:#084c3e;">Equipo Comercial</p>
+            <p style="margin:4px 0 0;">Aseos La Perfección</p>
+          </td>
+        </tr>
+        <tr><td bgcolor="#047857" height="4" style="height:4px;line-height:4px;font-size:1px;background-color:#047857;">&nbsp;</td></tr>
+      </table>
+      <!--[if mso]></td></tr></table><![endif]-->
+    </td>
+  </tr>
+</table>
+</body>
+</html>
+""", subtype="html")
     total = 0
     for adjunto in adjuntos:
         ruta = _ruta_adjunto_comercial(db, adjunto, lead.IdLead, cotizacion.IdCotizacion)
