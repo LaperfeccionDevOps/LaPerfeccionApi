@@ -98,6 +98,8 @@ class ComercialLeadEstadoUpdate(Entrada):
     # COTIZADO se asigna exclusivamente por envío exitoso.
     CodigoEstado: Literal['GANADA','PERDIDA','CANCELADA','NO_COTIZADO']
     Motivo: Texto
+    # Obligatoria únicamente para GANADA; el router valida pertenencia y envío.
+    IdCotizacionAceptada: Id | None = None
 
 class ComercialLeadSeguimientoCreate(Entrada):
     Descripcion: Texto

@@ -289,6 +289,12 @@ class LeadVistaResponse(ComercialLeadGestionResponse):
     NombreEstado: str
     NombreOrigen: str
     NombreLineaNegocio: str
+    # Cierres históricos sin referencia conservan null; no se infiere una oferta.
+    IdCotizacionAceptada: int | None = None
+    NumeroOfertaAceptada: str | None = None
+    ValorAntesIVAAceptado: str | None = None
+    # Solo se completa en la respuesta inmediata al cerrar como Ganada.
+    EstadoNotificacionGanada: str | None = None
 
 
 # Bogota usa UTC-5; evita depender de tzdata adicional en Windows.
@@ -299,6 +305,50 @@ def _dias_gestion(lead, ahora):
     inicio = lead.FechaCreacion.astimezone(_ZONA_BOGOTA).date()
     fin = (lead.FechaDetencionConteo or ahora).astimezone(_ZONA_BOGOTA).date()
     return max(1, (fin - inicio).days + 1)
+
+
+def _cotizaciones_aceptadas_leads(db, leads, estados):
+    ganados = {
+        l.IdLead: l.IdEstadoLead
+        for l in leads if estados[l.IdEstadoLead].Codigo == "GANADA"
+    }
+    if not ganados:
+        return {}
+    # La decisión se conserva en el evento de cierre, dentro de la misma
+    # transacción. Consulta en lote, sin depender del orden de las ofertas.
+    filas = db.query(
+        ComercialLeadHistorial.IdLead,
+        ComercialLeadHistorial.IdEstadoNuevo,
+        ComercialLeadHistorial.DatosNuevos,
+    ).filter(
+        ComercialLeadHistorial.IdLead.in_(list(ganados)),
+        ComercialLeadHistorial.TipoEvento == "CAMBIO_ESTADO",
+        ComercialLeadHistorial.IdEstadoNuevo.in_(set(ganados.values())),
+    ).order_by(
+        ComercialLeadHistorial.IdLead.asc(),
+        ComercialLeadHistorial.FechaEvento.desc(),
+        ComercialLeadHistorial.IdHistorial.desc(),
+    ).all()
+    aceptadas = {}
+    vistos = set()
+    for id_lead, id_estado, datos in filas:
+        if id_lead in vistos or ganados.get(id_lead) != id_estado:
+            continue
+        vistos.add(id_lead)
+        if not isinstance(datos, dict):
+            continue
+        id_cotizacion = datos.get("IdCotizacionAceptada")
+        numero = datos.get("NumeroOfertaAceptada")
+        valor = datos.get("ValorAntesIVAAceptado")
+        if (type(id_cotizacion) is int and 0 < id_cotizacion <= 2147483647
+                and isinstance(numero, str) and numero
+                and isinstance(valor, str) and valor):
+            aceptadas[id_lead] = {
+                "IdCotizacionAceptada": id_cotizacion,
+                "NumeroOfertaAceptada": numero,
+                "ValorAntesIVAAceptado": valor,
+            }
+    return aceptadas
 
 
 def _vistas_leads(db, leads):
@@ -321,6 +371,7 @@ def _vistas_leads(db, leads):
                     .filter(ComercialOrigenLead.IdOrigenLead.in_({l.IdOrigenLead for l in leads})).all())
     lineas = dict(db.query(ComercialLineaNegocio.IdLineaNegocio, ComercialLineaNegocio.Nombre)
                   .filter(ComercialLineaNegocio.IdLineaNegocio.in_({l.IdLineaNegocio for l in leads})).all())
+    aceptadas = _cotizaciones_aceptadas_leads(db, leads, estados)
     ahora = _ahora(db)
     return [
         LeadVistaResponse.model_validate({
@@ -334,6 +385,7 @@ def _vistas_leads(db, leads):
             "NombreEstado": estados[l.IdEstadoLead].Nombre,
             "NombreOrigen": origenes[l.IdOrigenLead],
             "NombreLineaNegocio": lineas[l.IdLineaNegocio],
+            **aceptadas.get(l.IdLead, {}),
         }) for l in leads
     ]
 
@@ -469,6 +521,31 @@ def cambiar_estado_lead(
         }
         if payload.CodigoEstado not in permitido.get(anterior.Codigo, set()):
             raise HTTPException(409, "Transición de estado no permitida.")
+        # GANADA exige identificar explícitamente la propuesta aceptada.
+        # El lead ya está bloqueado; mantener el orden lead -> cotización.
+        datos_cierre = None
+        if payload.CodigoEstado == "GANADA":
+            if payload.IdCotizacionAceptada is None:
+                raise HTTPException(422, "Seleccione la cotización aceptada por el cliente.")
+            aceptada = _obtener_cotizacion(
+                db, id_lead, payload.IdCotizacionAceptada, bloquear=True,
+            )
+            if aceptada.EstadoCotizacion != "ENVIADA" or aceptada.FechaEnvio is None:
+                raise HTTPException(409, "La cotización aceptada debe tener un envío confirmado.")
+            envio = db.query(ComercialCotizacionEnvio.IdEnvio).filter(
+                ComercialCotizacionEnvio.IdCotizacion == aceptada.IdCotizacion,
+                ComercialCotizacionEnvio.EstadoEnvio == "ENVIADO",
+            ).first()
+            if envio is None:
+                raise HTTPException(409, "No existe un envío confirmado para la cotización elegida.")
+            datos_cierre = {
+                "IdCotizacionAceptada": aceptada.IdCotizacion,
+                "NumeroOfertaAceptada": aceptada.NumeroOferta,
+                "ValorAntesIVAAceptado": format(aceptada.ValorAntesIVA, "f"),
+                "IdEnvioAceptado": envio[0],
+            }
+        elif payload.IdCotizacionAceptada is not None:
+            raise HTTPException(422, "Solo el estado Ganada admite una cotización aceptada.")
         nuevo = _estado_por_codigo(db, payload.CodigoEstado)
         fecha = _ahora(db)
         lead.IdEstadoLead = nuevo.IdEstadoLead
@@ -478,9 +555,20 @@ def cambiar_estado_lead(
             lead.FechaCierre = fecha
         _actualizar_auditoria(lead, usuario, fecha)
         _historial(db, lead, usuario, "CAMBIO_ESTADO", payload.Motivo, fecha,
-                   anterior=anterior.IdEstadoLead, nuevo=nuevo.IdEstadoLead)
+                   anterior=anterior.IdEstadoLead, nuevo=nuevo.IdEstadoLead,
+                   datos_nuevos=datos_cierre)
         db.flush()
         respuesta = _vistas_leads(db, [lead])[0]
+    # El cierre ya se confirmó: el correo es una operación independiente.
+    # Cualquier fallo de SMTP o de su auditoría jamás revierte el negocio.
+    if payload.CodigoEstado == "GANADA":
+        try:
+            resultado = _enviar_confirmacion_ganada(db, id_lead, usuario)
+            respuesta.EstadoNotificacionGanada = resultado["EstadoEnvio"]
+        except Exception:
+            db.rollback()
+            _LOG_COMERCIAL.exception("Confirmación de oportunidad ganada sin resultado confirmado.")
+            respuesta.EstadoNotificacionGanada = "NO_CONFIRMADO"
     return respuesta
 
 
@@ -1107,13 +1195,20 @@ def _correo_unico_comercial(correo):
     return correo
 
 
-def _preparar_mensaje_comercial(db, lead, cotizacion, payload):
+def _preparar_mensaje_comercial(db, lead, cotizacion, payload, confirmacion_ganada=False):
     # Importacion local: no conecta con SMTP al iniciar el aplicativo.
     from services.email_service import _obtener_configuracion_smtp
 
-    destinatario = _correo_unico_comercial(lead.CorreoElectronico)
-    if _correo_unico_comercial(payload.CorreoDestinatario) != destinatario:
-        raise HTTPException(409, "Confirme el correo vigente del lead antes de enviar.")
+    vigente = _correo_unico_comercial(lead.CorreoElectronico)
+    confirmado = _correo_unico_comercial(payload.CorreoDestinatario)
+    if confirmacion_ganada:
+        if confirmado.casefold() != vigente.casefold():
+            raise HTTPException(409, "El destinatario original no coincide con el correo vigente.")
+        destinatario = confirmado
+    else:
+        if confirmado != vigente:
+            raise HTTPException(409, "Confirme el correo vigente del lead antes de enviar.")
+        destinatario = vigente
     if _ambiente_comercial(db) == "QA":
         autorizado = (os.getenv("COMERCIAL_CORREO_QA_DESTINATARIO") or "").strip()
         if not autorizado or destinatario.casefold() != autorizado.casefold():
@@ -1131,12 +1226,33 @@ def _preparar_mensaje_comercial(db, lead, cotizacion, payload):
     except (ValueError, TypeError, OSError):
         raise HTTPException(503, "El servicio de correo no está configurado.")
     numero_oferta = " ".join(cotizacion.NumeroOferta.split())
-    asunto = "Cotización " + numero_oferta
+    asunto = ("Confirmación de propuesta aceptada — " if confirmacion_ganada else "Cotización ") + numero_oferta
     mensaje = EmailMessage()
     mensaje["From"] = configuracion["from"]
     mensaje["To"] = destinatario
     mensaje["Subject"] = asunto
     mensaje["Message-ID"] = make_msgid()
+    if confirmacion_ganada:
+        _contenido_confirmacion_ganada(mensaje, numero_oferta, cotizacion.ValorAntesIVA)
+    else:
+        _contenido_cotizacion_comercial(mensaje, numero_oferta)
+    total = 0
+    for adjunto in adjuntos:
+        ruta = _ruta_adjunto_comercial(db, adjunto, lead.IdLead, cotizacion.IdCotizacion)
+        with ruta.open("rb") as archivo:
+            contenido = archivo.read(_MAX_CORREO_COMERCIAL - total + 1)
+        total += len(contenido)
+        if total > _MAX_CORREO_COMERCIAL or len(contenido) != adjunto.TamanoBytes:
+            raise HTTPException(409, "El documento no coincide con la carga registrada o excede el límite.")
+        mime = _FORMATOS_COMERCIAL.get(Path(adjunto.NombreOriginal).suffix.lower(),
+                                       "application/octet-stream")
+        tipo, subtipo = mime.split("/", 1)
+        mensaje.add_attachment(contenido, maintype=tipo, subtype=subtipo,
+                               filename=adjunto.NombreOriginal)
+    return mensaje, configuracion, destinatario, asunto
+
+
+def _contenido_cotizacion_comercial(mensaje, numero_oferta):
     mensaje.set_content(
         "ASEOS LA PERFECCIÓN | Área Comercial\n\n"
         f"Propuesta comercial — {numero_oferta}\n\n"
@@ -1203,20 +1319,6 @@ def _preparar_mensaje_comercial(db, lead, cotizacion, payload):
 </body>
 </html>
 """, subtype="html")
-    total = 0
-    for adjunto in adjuntos:
-        ruta = _ruta_adjunto_comercial(db, adjunto, lead.IdLead, cotizacion.IdCotizacion)
-        with ruta.open("rb") as archivo:
-            contenido = archivo.read(_MAX_CORREO_COMERCIAL - total + 1)
-        total += len(contenido)
-        if total > _MAX_CORREO_COMERCIAL or len(contenido) != adjunto.TamanoBytes:
-            raise HTTPException(409, "El documento no coincide con la carga registrada o excede el límite.")
-        mime = _FORMATOS_COMERCIAL.get(Path(adjunto.NombreOriginal).suffix.lower(),
-                                       "application/octet-stream")
-        tipo, subtipo = mime.split("/", 1)
-        mensaje.add_attachment(contenido, maintype=tipo, subtype=subtipo,
-                               filename=adjunto.NombreOriginal)
-    return mensaje, configuracion, destinatario, asunto
 
 
 @router.get("/leads/{id_lead}/cotizaciones/{id_cotizacion}/envios",
@@ -1329,3 +1431,235 @@ def enviar_cotizacion(
     if resultado == "INDETERMINADO":
         raise HTTPException(503, "No se pudo confirmar el envío. No reintente hasta conciliar.")
     return respuesta
+
+
+# ==========================================================
+# 13. CONFIRMACION INSTITUCIONAL DE OPORTUNIDAD GANADA
+# ==========================================================
+
+def _contenido_confirmacion_ganada(mensaje, numero_oferta, valor):
+    # Formato colombiano, sin utilizar float ni redondear el valor económico.
+    valor_formateado = "$ " + format(valor, ",.2f").replace(",", "_").replace(".", ",").replace("_", ".")
+    agradecimiento = (
+        "Agradecemos la confianza depositada en Aseos La Perfección y la oportunidad "
+        "de ser su aliado en la prestación de nuestros servicios."
+    )
+    confirmacion = (
+        "De acuerdo con la aceptación de nuestra propuesta comercial, nos permitimos "
+        "confirmar la siguiente oferta:"
+    )
+    documentos = "Adjuntamos nuevamente la propuesta comercial aprobada para su consulta y validación."
+    siguientes = (
+        "Nuestro equipo estará atento a coordinar los siguientes pasos para la prestación del servicio. "
+        "Si requiere alguna aclaración, no dude en comunicarse con nosotros."
+    )
+    despedida = "Gracias por permitirnos acompañar su organización."
+    mensaje.set_content(
+        "ASEOS LA PERFECCIÓN | Área Comercial\n\n"
+        "Gracias por confiar en nosotros\n\n"
+        "Cordial saludo,\n\n"
+        f"{agradecimiento}\n\n{confirmacion}\n\n"
+        f"Número de oferta aceptada: {numero_oferta}\n"
+        f"Valor antes de IVA (COP): {valor_formateado}\n"
+        "Propuesta aceptada\n\n"
+        f"{documentos}\n\n{siguientes}\n\n{despedida}\n\n"
+        "Cordialmente,\nEquipo Comercial\nAseos La Perfección"
+    )
+    oferta_html = escape(numero_oferta)
+    valor_html = escape(valor_formateado)
+    mensaje.add_alternative(f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Confirmación de propuesta aceptada</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f3f5f4;color:#25352f;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#f3f5f4;">
+<tr><td align="center" style="padding:24px 12px;">
+<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #dce5e0;">
+<tr><td bgcolor="#084c3e" style="padding:28px 28px 24px;background-color:#084c3e;color:#ffffff;">
+<p style="margin:0;font-size:24px;font-weight:bold;line-height:1.3;">ASEOS LA PERFECCIÓN</p>
+<p style="margin:8px 0 0;color:#d1fae5;font-size:15px;line-height:1.5;">Área Comercial</p>
+</td></tr>
+<tr><td style="padding:28px;font-size:15px;line-height:1.65;color:#25352f;">
+<h1 style="margin:0 0 24px;font-size:23px;line-height:1.35;color:#084c3e;">Gracias por confiar en nosotros</h1>
+<p style="margin:0 0 16px;">Cordial saludo,</p>
+<p style="margin:0 0 16px;">{agradecimiento}</p>
+<p style="margin:0 0 20px;">{confirmacion}</p>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#edf8f2;border:1px solid #d0e6da;">
+<tr><td style="padding:16px;">
+<p style="margin:0 0 4px;color:#425c50;font-size:13px;">Número de oferta aceptada</p>
+<p style="margin:0;font-size:17px;font-weight:bold;color:#084c3e;word-break:break-word;">{oferta_html}</p>
+<p style="margin:12px 0 4px;color:#425c50;font-size:13px;">Valor antes de IVA (COP)</p>
+<p style="margin:0;color:#084c3e;font-size:23px;font-weight:bold;">{valor_html}</p>
+<p style="margin:12px 0 0;color:#047857;font-size:14px;font-weight:bold;">Propuesta aceptada</p>
+</td></tr></table>
+<p style="margin:24px 0 16px;">{documentos}</p>
+<p style="margin:0 0 16px;">{siguientes}</p>
+<p style="margin:0 0 20px;">{despedida}</p>
+<p style="margin:0 0 10px;">Cordialmente,</p>
+<p style="margin:0;font-weight:bold;color:#084c3e;">Equipo Comercial</p>
+<p style="margin:4px 0 0;">Aseos La Perfección</p>
+</td></tr>
+<tr><td bgcolor="#047857" height="4" style="height:4px;line-height:4px;font-size:1px;background-color:#047857;">&nbsp;</td></tr>
+</table>
+<!--[if mso]></td></tr></table><![endif]-->
+</td></tr></table>
+</body></html>""", subtype="html")
+
+
+_EVENTO_CONFIRMACION_GANADA = "GANADA_CONFIRMACION_ENVIO"
+
+
+def _contexto_confirmacion_ganada(db, lead, bloquear=False):
+    # Usar exclusivamente la decisión persistida de cierre, no el orden de ofertas.
+    estado = _estado_actual(db, lead)
+    if estado.Codigo != "GANADA":
+        raise HTTPException(409, "Solo una oportunidad ganada admite esta confirmación.")
+    cierre = db.query(ComercialLeadHistorial).filter(
+        ComercialLeadHistorial.IdLead == lead.IdLead,
+        ComercialLeadHistorial.TipoEvento == "CAMBIO_ESTADO",
+        ComercialLeadHistorial.IdEstadoNuevo == lead.IdEstadoLead,
+    ).order_by(ComercialLeadHistorial.IdHistorial.desc()).first()
+    datos = cierre.DatosNuevos if cierre is not None else None
+    if not isinstance(datos, dict) or type(datos.get("IdCotizacionAceptada")) is not int:
+        raise HTTPException(409, "Cierre histórico sin cotización aceptada identificada.")
+    cotizacion = _obtener_cotizacion(db, lead.IdLead, datos["IdCotizacionAceptada"], bloquear=bloquear)
+    if (cotizacion.EstadoCotizacion != "ENVIADA" or cotizacion.FechaEnvio is None
+            or datos.get("NumeroOfertaAceptada") != cotizacion.NumeroOferta
+            or datos.get("ValorAntesIVAAceptado") != format(cotizacion.ValorAntesIVA, "f")
+            or type(datos.get("IdEnvioAceptado")) is not int):
+        raise HTTPException(409, "La cotización aceptada no coincide con el registro de cierre.")
+    envio = db.query(ComercialCotizacionEnvio).filter(
+        ComercialCotizacionEnvio.IdEnvio == datos["IdEnvioAceptado"],
+        ComercialCotizacionEnvio.IdCotizacion == cotizacion.IdCotizacion,
+        ComercialCotizacionEnvio.EstadoEnvio == "ENVIADO",
+    ).one_or_none()
+    if envio is None:
+        raise HTTPException(409, "No existe el envío original confirmado de la oferta aceptada.")
+    return cierre, cotizacion, envio
+
+
+def _estado_confirmacion_ganada(db, lead, cierre, cotizacion, envio):
+    evento = db.query(ComercialLeadHistorial).filter(
+        ComercialLeadHistorial.IdLead == lead.IdLead,
+        ComercialLeadHistorial.TipoEvento == _EVENTO_CONFIRMACION_GANADA,
+    ).order_by(ComercialLeadHistorial.IdHistorial.desc()).first()
+    base = {
+        "IdLead": lead.IdLead, "IdCotizacion": cotizacion.IdCotizacion,
+        "NumeroOferta": cotizacion.NumeroOferta, "CorreoDestinatario": envio.CorreoDestinatario,
+        "EstadoEnvio": "NO_ENVIADO", "FechaEvento": None, "Mensaje": None,
+    }
+    if evento is None:
+        return base
+    datos = evento.DatosNuevos or {}
+    if (not isinstance(datos, dict) or datos.get("IdCierre") != cierre.IdHistorial
+            or datos.get("IdCotizacion") != cotizacion.IdCotizacion
+            or datos.get("IdEnvioOriginal") != envio.IdEnvio
+            or datos.get("EstadoEnvio") not in {"PENDIENTE", "ENVIADO", "FALLIDO", "INDETERMINADO"}):
+        raise HTTPException(409, "El historial de confirmación requiere conciliación.")
+    return {**base, "EstadoEnvio": datos["EstadoEnvio"],
+            "FechaEvento": evento.FechaEvento, "Mensaje": datos.get("Mensaje")}
+
+
+def _registrar_confirmacion_ganada(db, lead, usuario, datos, estado, mensaje):
+    fecha = _ahora(db)
+    _historial(db, lead, usuario, _EVENTO_CONFIRMACION_GANADA, mensaje, fecha,
+               datos_nuevos={**datos, "EstadoEnvio": estado, "Mensaje": mensaje})
+    return fecha
+
+
+@router.get("/leads/{id_lead}/confirmacion-ganada")
+def consultar_confirmacion_ganada(
+    id_lead: int, db: Session = Depends(get_db),
+    current=Depends(require_comercial_consulta),
+):
+    lead = _obtener_lead(db, id_lead)
+    contexto = _contexto_confirmacion_ganada(db, lead)
+    return _estado_confirmacion_ganada(db, lead, *contexto)
+
+
+def _enviar_confirmacion_ganada(db, id_lead, usuario):
+    from services.email_service import _enviar_mensaje_smtp
+
+    # Bloquear el Lead primero, como en el envío original. La reserva se confirma
+    # antes de tocar SMTP, y solo una reserva puede estar en vuelo.
+    with _transaccion(db):
+        lead = _obtener_lead(db, id_lead, bloquear=True)
+        cierre, cotizacion, envio = _contexto_confirmacion_ganada(db, lead, bloquear=True)
+        estado = _estado_confirmacion_ganada(db, lead, cierre, cotizacion, envio)
+        if estado["EstadoEnvio"] not in {"NO_ENVIADO", "FALLIDO"}:
+            return estado  # Idempotencia: no duplicar ENVIADO ni entregas inciertas.
+        datos = {
+            "IdCierre": cierre.IdHistorial, "IdCotizacion": cotizacion.IdCotizacion,
+            "IdEnvioOriginal": envio.IdEnvio, "NumeroOferta": cotizacion.NumeroOferta,
+            "CorreoDestinatario": envio.CorreoDestinatario,
+            "IdIntento": secrets.token_hex(16),
+        }
+        try:
+            # El destinatario se toma del envío aprobado y nunca del cuerpo de
+            # la petición. Si cambió el correo del Lead, bloquear por seguridad.
+            correo = _correo_unico_comercial(envio.CorreoDestinatario)
+            if (_correo_unico_comercial(cotizacion.CorreoDestinatario).casefold() != correo.casefold()
+                    or _correo_unico_comercial(lead.CorreoElectronico).casefold() != correo.casefold()):
+                raise HTTPException(409, "El destinatario original no coincide con el correo vigente. Requiere revisión.")
+            payload = ComercialCotizacionEnviar(CorreoDestinatario=correo)
+            mensaje, configuracion, destinatario, asunto = _preparar_mensaje_comercial(
+                db, lead, cotizacion, payload, confirmacion_ganada=True,
+            )
+        except HTTPException as exc:
+            detalle = str(exc.detail)
+            fecha = _registrar_confirmacion_ganada(db, lead, usuario, datos, "FALLIDO", detalle)
+            return {**estado, "EstadoEnvio": "FALLIDO", "FechaEvento": fecha, "Mensaje": detalle}
+        except (OSError, ValueError, TypeError):
+            detalle = "No fue posible preparar los documentos o el correo de confirmación."
+            fecha = _registrar_confirmacion_ganada(db, lead, usuario, datos, "FALLIDO", detalle)
+            return {**estado, "EstadoEnvio": "FALLIDO", "FechaEvento": fecha, "Mensaje": detalle}
+        datos["MessageId"] = str(mensaje["Message-ID"])
+        datos["Asunto"] = asunto
+        datos["Adjuntos"] = [
+            {"Nombre": parte.get_filename(), "TamanoBytes": len(parte.get_payload(decode=True))}
+            for parte in mensaje.iter_attachments()
+        ]
+        _registrar_confirmacion_ganada(db, lead, usuario, datos, "PENDIENTE", "Confirmación reservada.")
+
+    resultado = "ENVIADO"
+    detalle = "El servidor SMTP aceptó el correo de confirmación."
+    try:
+        _enviar_mensaje_smtp(mensaje=mensaje, configuracion=configuracion)
+    except (smtplib.SMTPRecipientsRefused, smtplib.SMTPAuthenticationError):
+        resultado, detalle = "FALLIDO", "El servidor de correo rechazó la confirmación."
+    except Exception:
+        resultado, detalle = "INDETERMINADO", "No se pudo confirmar el envío. No reintente hasta conciliar."
+
+    try:
+        with _transaccion(db):
+            lead = _obtener_lead(db, id_lead, bloquear=True)
+            contexto = _contexto_confirmacion_ganada(db, lead, bloquear=True)
+            estado = _estado_confirmacion_ganada(db, lead, *contexto)
+            if estado["EstadoEnvio"] != "PENDIENTE":
+                raise HTTPException(409, "El intento de confirmación requiere conciliación.")
+            # Solo el intento reservado puede finalizarse.
+            ultimo = db.query(ComercialLeadHistorial).filter(
+                ComercialLeadHistorial.IdLead == id_lead,
+                ComercialLeadHistorial.TipoEvento == _EVENTO_CONFIRMACION_GANADA,
+            ).order_by(ComercialLeadHistorial.IdHistorial.desc()).first()
+            if ultimo.DatosNuevos.get("IdIntento") != datos["IdIntento"]:
+                raise HTTPException(409, "El intento de confirmación requiere conciliación.")
+            fecha = _registrar_confirmacion_ganada(db, lead, usuario, datos, resultado, detalle)
+            respuesta = {**estado, "EstadoEnvio": resultado, "FechaEvento": fecha, "Mensaje": detalle}
+    except Exception:
+        _LOG_COMERCIAL.exception("Resultado SMTP de confirmación ganada pendiente de conciliación.")
+        raise HTTPException(503, "Resultado pendiente de conciliación. No reintente.") from None
+    return respuesta
+
+
+@router.post("/leads/{id_lead}/confirmacion-ganada")
+def enviar_confirmacion_ganada(
+    id_lead: int, db: Session = Depends(get_db), current=Depends(_require_gestionar),
+):
+    # Acción explícita para cierres existentes o fallos seguros. No permite
+    # cambiar destinatarios ni reenviar una confirmación ya aceptada por SMTP.
+    return _enviar_confirmacion_ganada(db, id_lead, current["usuario"])
