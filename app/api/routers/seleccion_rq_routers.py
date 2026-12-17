@@ -1379,8 +1379,9 @@ def listar_candidatos_disponibles_rq(
     """Consulta de solo lectura para sugerencias y búsqueda manual en una RQ.
 
     La asignación de perfil vigente se obtiene del último registro de
-    AsignacionPerfilZonaSeleccion. Se comparan sus requisitos de experiencia
-    y escolaridad del catálogo, no el género de la persona ni del perfil.
+    AsignacionPerfilZonaSeleccion. Las recomendaciones automáticas coinciden
+    por IdPerfilRQ asignado, no por textos similares ni por género de la persona.
+    La búsqueda manual sigue disponible para otros perfiles.
     La vinculación continúa siendo una acción explícita con sus validaciones.
     """
     row_rq = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
@@ -1430,29 +1431,14 @@ def listar_candidatos_disponibles_rq(
 
     filas = db.execute(
         text(r"""
-            WITH perfiles_tecnicos AS (
-                SELECT p."IdPerfilRQ", p."CodigoPerfil", p."DescripcionPerfil",
-                       NULLIF(TRIM(REGEXP_REPLACE(
-                           REGEXP_REPLACE(LOWER(COALESCE(p."DescripcionPerfil", '')),
-                               '\moperari[oa]s?\M(?:[[:space:]]*\([oa]\)|/[oa])?',
-                               'operario', 'g'),
-                           '[[:space:]]+', ' ', 'g')), '') AS descripcion_tecnica,
-                       NULLIF(TRIM(REGEXP_REPLACE(
-                           LOWER(COALESCE(CAST(p."NivelEscolaridad" AS TEXT), '')),
-                           '[[:space:]]+', ' ', 'g')), '') AS escolaridad_tecnica
-                FROM public."PerfilRQ" p
-                WHERE COALESCE(p."Activo", TRUE) = TRUE
-            ),
-            candidatos AS (
+            WITH candidatos AS (
                 SELECT rp."IdRegistroPersonal", rp."Nombres", rp."Apellidos",
                        rp."NumeroIdentificacion", rp."IdEstadoProceso",
                        ep."Nombre" AS "EstadoProceso",
                        cargo."NombreCargo",
                        perfil."IdPerfilRQ", perfil."CodigoPerfil", perfil."DescripcionPerfil",
                        COALESCE(
-                           objetivo.descripcion_tecnica IS NOT NULL
-                           AND perfil.descripcion_tecnica = objetivo.descripcion_tecnica
-                           AND perfil.escolaridad_tecnica IS NOT DISTINCT FROM objetivo.escolaridad_tecnica,
+                           perfil."IdPerfilRQ" = :id_perfil,
                            FALSE
                        ) AS "PerfilCompatible"
                 FROM public."RegistroPersonal" rp
@@ -1465,10 +1451,9 @@ def listar_candidatos_disponibles_rq(
                     ORDER BY ap."IdAsignacionPerfilZonaSeleccion" DESC
                     LIMIT 1
                 ) asignacion ON TRUE
-                LEFT JOIN perfiles_tecnicos perfil
+                LEFT JOIN public."PerfilRQ" perfil
                     ON perfil."IdPerfilRQ" = asignacion."IdPerfilRQ"
-                LEFT JOIN perfiles_tecnicos objetivo
-                    ON objetivo."IdPerfilRQ" = :id_perfil
+                   AND COALESCE(perfil."Activo", TRUE) = TRUE
                 LEFT JOIN LATERAL (
                     SELECT ca."NombreCargo"
                     FROM public."AsignacionCargoCliente" acc
@@ -1977,34 +1962,32 @@ def avanzar_candidato_rq_a_contratacion(
         raise HTTPException(status_code=409, detail="El candidato no está en un estado activo de Selección.")
 
     usuario = _usuario_actual(current)
-    # Respaldo para candidatos asociados antes de este ajuste o por
-    # otros flujos. Nunca crea un ciclo duplicado.
+    # La RQ nunca debe saltarse la asignación guardada ni las demás reglas
+    # del avance normal. Reutilizar la transición de estado autoritativa.
+    from api.routers.aspirante_routers import (
+        _exigir_asignacion_guardada_para_contratacion,
+        actualizar_estado_aspirante,
+    )
+
     try:
+        _exigir_asignacion_guardada_para_contratacion(
+            db, id_registro_personal, bloquear=True
+        )
         _asegurar_vinculacion_inicial_rq(
             db, id_registro_personal, rq, usuario, float(vinculo["Salario"])
+        )
+        # Este controlador registra la trazabilidad y confirma la transacción
+        # solamente después de superar todas las validaciones de Selección.
+        actualizar_estado_aspirante(
+            id_registro=id_registro_personal,
+            nuevo_estado=24,
+            usuario=usuario,
+            db=db,
+            current=current,
         )
     except Exception:
         db.rollback()
         raise
-
-    db.execute(
-        text('''
-            UPDATE public."RegistroPersonal"
-            SET "IdEstadoProceso" = 24
-            WHERE "IdRegistroPersonal" = :id_persona;
-        '''),
-        {"id_persona": id_registro_personal},
-    )
-    db.execute(
-        text('''
-            INSERT INTO public."HistorialEstadoContratacion"
-                ("IdRegistroPersonal", "EstadoAnterior", "EstadoNuevo",
-                 "FechaMovimiento", "UsuarioMovimiento")
-            VALUES (:id_persona, :estado_anterior, 24, CURRENT_TIMESTAMP, :usuario);
-        '''),
-        {"id_persona": id_registro_personal, "estado_anterior": estado_anterior, "usuario": usuario},
-    )
-    db.commit()
 
     rq_actualizada = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {

@@ -3,6 +3,7 @@
 # ruff: noqa
 
 from datetime import date, datetime, timedelta
+from math import isfinite
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
@@ -1067,6 +1068,60 @@ def obtener_aspirante(
     return aspirante
 
 
+def _exigir_asignacion_guardada_para_contratacion(
+    db: Session, id_registro: int, bloquear: bool = False,
+) -> dict:
+    """Comprueba la asignación persistida, no los datos precargados de la RQ/VL."""
+    bloqueo_sql = " FOR UPDATE" if bloquear else ""
+    asignacion = db.execute(
+        text("""
+            SELECT "IdAsignacionCargoCliente", "IdCargo", "IdCliente", "Salario"
+            FROM public."AsignacionCargoCliente"
+            WHERE "IdRegistroPersonal" = :id
+            ORDER BY "FechaActualizacion" DESC NULLS LAST,
+                     "FechaCreacion" DESC NULLS LAST,
+                     "IdAsignacionCargoCliente" DESC
+            LIMIT 1
+        """ + bloqueo_sql),
+        {"id": id_registro},
+    ).mappings().first()
+    valida = False
+    if asignacion is not None:
+        try:
+            salario = float(asignacion["Salario"])
+            valida = (
+                int(asignacion["IdCargo"]) > 0
+                and int(asignacion["IdCliente"]) > 0
+                and isfinite(salario) and salario > 0
+            )
+        except (TypeError, ValueError, OverflowError):
+            valida = False
+    if not valida:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Asignación pendiente de guardar. No es posible avanzar a Contratación. "
+                "Complete el cargo, cliente y salario y oprima Guardar en "
+                "Asignación de cargo y cliente, incluso si los datos ya aparecen "
+                "diligenciados desde la RQ. Luego intente nuevamente."
+            ),
+        )
+    return dict(asignacion)
+
+
+@router.get("/aspirantes/{id_registro}/asignacion-guardada")
+def verificar_asignacion_guardada(
+    id_registro: int,
+    db: Session = Depends(get_db),
+    current=Depends(require_roles_ids(ROL_SELECCION, ROL_TALENTO_HUMANO, ROL_CONTRATACION)),
+):
+    """Consulta de solo lectura utilizada al intentar avanzar a Contratación."""
+    return {
+        "success": True,
+        "data": _exigir_asignacion_guardada_para_contratacion(db, id_registro),
+    }
+
+
 @router.put("/aspirantes/{id_registro}/estado")
 def actualizar_estado_aspirante(
     id_registro: int,
@@ -1111,50 +1166,10 @@ def actualizar_estado_aspirante(
 
         estado_anterior = registro_actual.get("IdEstadoProceso")
 
-        # Validación de negocio para avanzar a Contratación (estado 24).
-        # El estado 24 solo puede asignarse cuando existe una asignación
-        # completa de Cargo + Cliente + Salario para el aspirante.
+        # La asignación real debe existir en AsignacionCargoCliente, incluso si
+        # el candidato ya recibió los datos del cargo mediante una RQ.
         if nuevo_estado == 24:
-            asignacion = db.execute(
-                text("""
-                    SELECT
-                        "IdCargo",
-                        "IdCliente",
-                        "Salario"
-                    FROM public."AsignacionCargoCliente"
-                    WHERE "IdRegistroPersonal" = :id
-                    LIMIT 1
-                """),
-                {"id": id_registro},
-            ).mappings().first()
-
-            tiene_cargo = (
-                asignacion is not None
-                and asignacion.get("IdCargo") is not None
-                and int(asignacion.get("IdCargo")) > 0
-            )
-
-            tiene_cliente = (
-                asignacion is not None
-                and asignacion.get("IdCliente") is not None
-                and int(asignacion.get("IdCliente")) > 0
-            )
-
-            salario = asignacion.get("Salario") if asignacion else None
-            try:
-                salario_valido = salario is not None and float(salario) > 0
-            except (TypeError, ValueError):
-                salario_valido = False
-
-            if not tiene_cargo or not tiene_cliente or not salario_valido:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        "No es posible avanzar a contratación. "
-                        "Complete el cargo, cliente y salario y oprima el botón Guardar "
-                        "en Asignación de Cargo y Cliente, incluso si los datos ya aparecen diligenciados desde la RQ. Luego intente avanzar nuevamente."
-                    ),
-                )
+            _exigir_asignacion_guardada_para_contratacion(db, id_registro, bloquear=True)
 
         # Intervención 15: durante Selección la empresa es opcional.
         # Solo al pasar a Contratación se exige un ciclo EN_PROCESO con
