@@ -49,6 +49,75 @@ class DatosSeleccionRepository:
             raise HTTPException(409, 'Hay datos de selección duplicados para este proceso. Solicite revisión.')
         return filas[0] if filas else None
 
+    def _adoptar_borrador_primer_ciclo(self, db: Session, id_persona: int, ciclo: int) -> DatosSeleccion | None:
+        """Recupera un único borrador inicial sin tocar ciclos anteriores.
+
+        Debe ejecutarse con RegistroPersonal y sus ciclos ya bloqueados
+        por _ciclo(guardar=True), y dentro de la transacción del upsert.
+        """
+        params = {'id': id_persona, 'ciclo': ciclo}
+        permitido = db.execute(text('''
+            SELECT 1
+            FROM public."VinculacionLaboral" v
+            WHERE v."IdRegistroPersonal" = :id
+              AND v."IdVinculacionLaboral" = :ciclo
+              AND v."NumeroCiclo" = 1
+              AND v."TipoVinculacion" = 'NUEVO'
+              AND v."EstadoVinculacion" = 'EN_PROCESO'
+              AND NOT EXISTS (
+                  SELECT 1 FROM public."VinculacionLaboral" x
+                  WHERE x."IdRegistroPersonal" = :id
+                    AND x."IdVinculacionLaboral" <> :ciclo
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public."RegistroPersonal"
+                  WHERE "IdRegistroPersonal" = :id AND "FechaIngresoHistorica" IS NOT NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public."ContratacionBasica" WHERE "IdRegistroPersonal" = :id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public."RetiroLaboral" WHERE "IdRegistroPersonal" = :id
+              )
+        '''), params).first()
+        if not permitido:
+            return None
+
+        # No vincular por fecha ni elegir arbitrariamente entre dos filas.
+        filas = db.execute(text('''
+            SELECT "IdDatosSeleccion", "IdVinculacionLaboral"
+            FROM public."DatosSeleccion"
+            WHERE "IdRegistroPersonal" = :id
+            ORDER BY "IdDatosSeleccion" FOR UPDATE
+        '''), params).mappings().all()
+        neutros = [fila for fila in filas if fila['IdVinculacionLaboral'] is None]
+        if not filas:
+            return None
+        if len(filas) != 1 or len(neutros) != 1:
+            raise HTTPException(409, 'Datos de selección ambiguos; requiere revisión antes de asociar el ciclo.')
+
+        borrador = self._buscar(db, id_persona, None, guardar=True)
+        if borrador is None or borrador.IdDatosSeleccion != neutros[0]['IdDatosSeleccion']:
+            raise HTTPException(409, 'Los datos de selección cambiaron. Abra nuevamente el aspirante.')
+
+        # Conservar los contextos previamente guardados; no sobrescribir
+        # un contexto que ya esté diligenciado en la vinculación.
+        db.execute(text('''
+            UPDATE public."VinculacionLaboral" v
+            SET "ContextoAcademicoSeleccion" = COALESCE(
+                    NULLIF(BTRIM(v."ContextoAcademicoSeleccion"), ''), ds."ContextoAcademicoSeleccion"),
+                "ContextoLaboralSeleccion" = COALESCE(
+                    NULLIF(BTRIM(v."ContextoLaboralSeleccion"), ''), ds."ContextoLaboralSeleccion")
+            FROM public."DatosSeleccion" ds
+            WHERE v."IdRegistroPersonal" = :id
+              AND v."IdVinculacionLaboral" = :ciclo
+              AND ds."IdRegistroPersonal" = :id
+              AND ds."IdDatosSeleccion" = :dato
+              AND ds."IdVinculacionLaboral" IS NULL
+        '''), {**params, 'dato': borrador.IdDatosSeleccion})
+        borrador.IdVinculacionLaboral = ciclo
+        return borrador
+
     def get_by_registro_personal(self, db: Session, id_registro_personal: int) -> DatosSeleccion | None:
         ciclo, permitido = self._ciclo(db, id_registro_personal)
         return self._buscar(db, id_registro_personal, ciclo) if permitido else None
@@ -70,6 +139,8 @@ class DatosSeleccionRepository:
                            Arl=payload.get('Arl'), AntecedentesMedicos=antecedentes,
                            Medicamentos=payload.get('Medicamentos'),
                            UsuarioActualizacion=payload['UsuarioActualizacion'])
+            if existente is None and ciclo is not None:
+                existente = self._adoptar_borrador_primer_ciclo(db, id_persona, ciclo)
             if existente is None:
                 existente = DatosSeleccion(IdRegistroPersonal=id_persona, IdVinculacionLaboral=ciclo,
                     FechaProceso=datetime.now(timezone(timedelta(hours=-5))).date(), **valores)

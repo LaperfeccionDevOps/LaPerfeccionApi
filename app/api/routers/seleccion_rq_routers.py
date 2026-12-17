@@ -5,7 +5,7 @@ from typing import Optional
 from datetime import timezone
 from io import BytesIO
 
-from fastapi import APIRouter, Depends, Form, HTTPException, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -361,6 +361,7 @@ CONSULTA_BASE_RQ_SELECCION = """
         rq."Ciudad",
         rq."IdCiudad",
         rq."IdTipoContrato",
+        rq."DuracionContratoMeses",
         rq."CargoAprobadoPlanta",
         rq."Turno",
         rq."MotivoVacante",
@@ -700,6 +701,7 @@ def _serializar_rq_seleccion(db: Session, row, incluir_candidatos: bool = True) 
         "IdCiudad": int(row["IdCiudad"]) if row["IdCiudad"] is not None else None,
         "Ciudad": row["NombreCiudadFinal"],
         "IdTipoContrato": int(row["IdTipoContrato"]) if row["IdTipoContrato"] is not None else None,
+        "DuracionContratoMeses": row["DuracionContratoMeses"],
         "TipoContrato": row["TipoContrato"],
         "CargoAprobadoPlanta": row["CargoAprobadoPlanta"],
         "Turno": row["Turno"],
@@ -1061,6 +1063,15 @@ def _asegurar_vinculacion_inicial_rq(
                 accion = "EMPRESA_ASIGNADA_A_CICLO_ABIERTO"
             else:
                 accion = "CICLO_ABIERTO_EXISTENTE"
+            if tipo_rq == "PERSONAL_NUEVO" and rq["DuracionContratoMeses"] is not None:
+                db.execute(text("""
+                    UPDATE public."VinculacionLaboral"
+                    SET "IdTipoContrato" = :tipo, "DuracionContratoMeses" = :meses,
+                        "FechaActualizacion" = NOW(), "UsuarioActualizacion" = :usuario
+                    WHERE "IdVinculacionLaboral" = :id AND "EstadoVinculacion" = 'EN_PROCESO'
+                      AND "TipoVinculacion" = 'NUEVO' AND "FechaIngreso" IS NULL
+                """), {"tipo": rq["IdTipoContrato"], "meses": rq["DuracionContratoMeses"],
+                       "usuario": usuario, "id": id_vinculacion})
             return {"accion": accion, "IdVinculacionLaboral": id_vinculacion}
 
         if estado == "ACTIVO":
@@ -1110,14 +1121,14 @@ def _asegurar_vinculacion_inicial_rq(
                 "IdRegistroPersonal", "NumeroCiclo", "TipoVinculacion",
                 "EstadoVinculacion", "FechaInicioProceso", "FechaIngreso",
                 "FechaRetiro", "IdCargo", "IdCliente", "Salario",
-                "IdTipoContrato", "FechaCreacion", "FechaActualizacion",
+                "IdTipoContrato", "DuracionContratoMeses", "FechaCreacion", "FechaActualizacion",
                 "UsuarioActualizacion", "IdEmpresaContratante"
             )
             VALUES
             (
                 :id_registro, 1, 'NUEVO', 'EN_PROCESO', NOW(),
                 NULL, NULL, :id_cargo, :id_cliente, :salario,
-                :id_tipo_contrato, NOW(), NOW(), :usuario, :id_empresa
+                :id_tipo_contrato, :duracion, NOW(), NOW(), :usuario, :id_empresa
             )
             RETURNING "IdVinculacionLaboral";
         """),
@@ -1127,6 +1138,7 @@ def _asegurar_vinculacion_inicial_rq(
             "id_cliente": rq["IdCliente"],
             "salario": salario,
             "id_tipo_contrato": rq["IdTipoContrato"],
+            "duracion": rq["DuracionContratoMeses"],
             "usuario": usuario,
             "id_empresa": id_empresa,
         },
@@ -1316,6 +1328,162 @@ def actualizar_tipificacion_rq(
 # ============================================================
 # VINCULAR CANDIDATO A RQ
 # ============================================================
+
+@router.get("/{id_rq_operaciones}/candidatos-disponibles")
+def listar_candidatos_disponibles_rq(
+    id_rq_operaciones: int,
+    search: str = Query("", max_length=100),
+    solo_perfil: bool = Query(True),
+    limit: int = Query(30, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current=Depends(require_seleccion_rq),
+):
+    """Consulta de solo lectura para sugerencias y búsqueda manual en una RQ.
+
+    La asignación de perfil vigente se obtiene del último registro de
+    AsignacionPerfilZonaSeleccion. Las recomendaciones automáticas coinciden
+    por IdPerfilRQ asignado, no por textos similares ni por género de la persona.
+    La búsqueda manual sigue disponible para otros perfiles.
+    La vinculación continúa siendo una acción explícita con sus validaciones.
+    """
+    row_rq = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
+    id_perfil = row_rq["IdPerfilRQ"]
+    id_empresa = row_rq["IdEmpresaContratante"]
+    termino = search.strip()
+    respuesta = {
+        "IdRQOperaciones": id_rq_operaciones,
+        "IdPerfilRQ": id_perfil,
+        "solo_perfil": solo_perfil,
+        "limit": limit,
+        "offset": offset,
+        "has_more": False,
+        "data": [],
+    }
+
+    if (
+        row_rq["EstadoRQ"] in {"CANCELADO", "CERRADO", "CUBIERTA"}
+        or row_rq["EstadoCasoRRLL"] == "CANCELADO"
+    ):
+        return {**respuesta, "motivo": "RQ_NO_GESTIONABLE"}
+
+    if id_empresa is None or not db.execute(
+        text('SELECT 1 FROM public."EmpresaContratante" WHERE "IdEmpresaContratante" = :id AND "Activo" = TRUE'),
+        {"id": id_empresa},
+    ).first():
+        return {**respuesta, "motivo": "SIN_EMPRESA"}
+
+    activos = db.execute(
+        text("""
+            SELECT COUNT(*)
+            FROM public."RQCandidato"
+            WHERE "IdRQOperaciones" = :id_rq
+              AND COALESCE("Activo", TRUE) = TRUE
+        """),
+        {"id_rq": id_rq_operaciones},
+    ).scalar() or 0
+    if int(activos) >= int(row_rq["CantidadSolicitada"] or 1):
+        return {**respuesta, "motivo": "SIN_CUPOS"}
+
+    if solo_perfil and id_perfil is None:
+        return {**respuesta, "motivo": "SIN_PERFIL"}
+
+    # Evitar listar masivamente perfiles no relacionados en la búsqueda manual.
+    if not solo_perfil and len(termino) < 2:
+        return {**respuesta, "motivo": "BUSQUEDA_CORTA"}
+
+    filas = db.execute(
+        text(r"""
+            WITH candidatos AS (
+                SELECT rp."IdRegistroPersonal", rp."Nombres", rp."Apellidos",
+                       rp."NumeroIdentificacion", rp."IdEstadoProceso",
+                       ep."Nombre" AS "EstadoProceso",
+                       cargo."NombreCargo",
+                       perfil."IdPerfilRQ", perfil."CodigoPerfil", perfil."DescripcionPerfil",
+                       COALESCE(
+                           perfil."IdPerfilRQ" = :id_perfil,
+                           FALSE
+                       ) AS "PerfilCompatible"
+                FROM public."RegistroPersonal" rp
+                LEFT JOIN public."EstadoProceso" ep
+                    ON ep."IdEstadoProceso" = rp."IdEstadoProceso"
+                LEFT JOIN LATERAL (
+                    SELECT ap."IdPerfilRQ"
+                    FROM public."AsignacionPerfilZonaSeleccion" ap
+                    WHERE ap."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                    ORDER BY ap."IdAsignacionPerfilZonaSeleccion" DESC
+                    LIMIT 1
+                ) asignacion ON TRUE
+                LEFT JOIN public."PerfilRQ" perfil
+                    ON perfil."IdPerfilRQ" = asignacion."IdPerfilRQ"
+                   AND COALESCE(perfil."Activo", TRUE) = TRUE
+                LEFT JOIN LATERAL (
+                    SELECT ca."NombreCargo"
+                    FROM public."AsignacionCargoCliente" acc
+                    JOIN public."Cargo" ca ON ca."IdCargo" = acc."IdCargo"
+                    WHERE acc."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                    ORDER BY acc."FechaActualizacion" DESC NULLS LAST,
+                             acc."FechaCreacion" DESC NULLS LAST,
+                             acc."IdCargo" DESC
+                    LIMIT 1
+                ) cargo ON TRUE
+                WHERE rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 26)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public."RQCandidato" rc
+                      JOIN public."RQOperaciones" rq_v
+                        ON rq_v."IdRQOperaciones" = rc."IdRQOperaciones"
+                      WHERE rc."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                        AND COALESCE(rc."Activo", TRUE) = TRUE
+                        AND (
+                            rc."IdRQOperaciones" = :id_rq
+                            OR COALESCE(rq_v."Activo", TRUE) = TRUE
+                        )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public."VinculacionLaboral" vl
+                      WHERE vl."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                        AND (
+                            vl."EstadoVinculacion" = 'ACTIVO'
+                            OR (
+                                vl."EstadoVinculacion" = 'EN_PROCESO'
+                                AND vl."IdEmpresaContratante" IS NOT NULL
+                                AND vl."IdEmpresaContratante" <> :id_empresa
+                            )
+                        )
+                  )
+                  AND (
+                      :termino = ''
+                      OR STRPOS(
+                          LOWER(CONCAT_WS(' ', rp."Nombres", rp."Apellidos", rp."NumeroIdentificacion")),
+                          LOWER(:termino)
+                      ) > 0
+                  )
+            )
+            SELECT *
+            FROM candidatos
+            WHERE (NOT :solo_perfil OR "PerfilCompatible")
+            ORDER BY LOWER(COALESCE("Nombres", '')),
+                     LOWER(COALESCE("Apellidos", '')),
+                     "IdRegistroPersonal"
+            LIMIT :limite OFFSET :offset
+        """),
+        {
+            "id_rq": id_rq_operaciones,
+            "id_perfil": id_perfil,
+            "id_empresa": id_empresa,
+            "termino": termino,
+            "solo_perfil": solo_perfil,
+            "limite": limit + 1,
+            "offset": offset,
+        },
+    ).mappings().all()
+
+    respuesta["data"] = [dict(fila) for fila in filas[:limit]]
+    respuesta["has_more"] = len(filas) > limit
+    return respuesta
+
 
 @router.post("/{id_rq_operaciones}/candidatos")
 def vincular_candidato_rq(
@@ -1619,6 +1787,7 @@ def consultar_empresas_candidatos_rq(
             SELECT rc."IdRegistroPersonal", rc."IdRQOperaciones",
                    rq."IdEmpresaContratante",
                    rq."IdTipoContrato",
+                   rq."DuracionContratoMeses",
                    ec."Codigo" AS "CodigoEmpresaContratante",
                    ec."Nombre" AS "NombreEmpresaContratante"
             FROM public."RQCandidato" rc
@@ -1648,6 +1817,7 @@ def consultar_empresas_candidatos_rq(
             "IdRQOperaciones": int(row["IdRQOperaciones"]),
             "IdEmpresaContratante": int(row["IdEmpresaContratante"]),
             "IdTipoContrato": int(row["IdTipoContrato"]) if row["IdTipoContrato"] is not None else None,
+            "DuracionContratoMeses": row["DuracionContratoMeses"],
             "CodigoEmpresaContratante": row["CodigoEmpresaContratante"],
             "NombreEmpresaContratante": row["NombreEmpresaContratante"],
         }
@@ -1755,34 +1925,32 @@ def avanzar_candidato_rq_a_contratacion(
         raise HTTPException(status_code=409, detail="El candidato no está en un estado activo de Selección.")
 
     usuario = _usuario_actual(current)
-    # Respaldo para candidatos asociados antes de este ajuste o por
-    # otros flujos. Nunca crea un ciclo duplicado.
+    # La RQ nunca debe saltarse la asignación guardada ni las demás reglas
+    # del avance normal. Reutilizar la transición de estado autoritativa.
+    from api.routers.aspirante_routers import (
+        _exigir_asignacion_guardada_para_contratacion,
+        actualizar_estado_aspirante,
+    )
+
     try:
+        _exigir_asignacion_guardada_para_contratacion(
+            db, id_registro_personal, bloquear=True
+        )
         _asegurar_vinculacion_inicial_rq(
             db, id_registro_personal, rq, usuario, float(vinculo["Salario"])
+        )
+        # Este controlador registra la trazabilidad y confirma la transacción
+        # solamente después de superar todas las validaciones de Selección.
+        actualizar_estado_aspirante(
+            id_registro=id_registro_personal,
+            nuevo_estado=24,
+            usuario=usuario,
+            db=db,
+            current=current,
         )
     except Exception:
         db.rollback()
         raise
-
-    db.execute(
-        text('''
-            UPDATE public."RegistroPersonal"
-            SET "IdEstadoProceso" = 24
-            WHERE "IdRegistroPersonal" = :id_persona;
-        '''),
-        {"id_persona": id_registro_personal},
-    )
-    db.execute(
-        text('''
-            INSERT INTO public."HistorialEstadoContratacion"
-                ("IdRegistroPersonal", "EstadoAnterior", "EstadoNuevo",
-                 "FechaMovimiento", "UsuarioMovimiento")
-            VALUES (:id_persona, :estado_anterior, 24, CURRENT_TIMESTAMP, :usuario);
-        '''),
-        {"id_persona": id_registro_personal, "estado_anterior": estado_anterior, "usuario": usuario},
-    )
-    db.commit()
 
     rq_actualizada = _validar_rq(db, id_rq_operaciones, solo_consulta=True)
     return {

@@ -582,7 +582,8 @@ def _consultar_pqrf_personales(
             SELECT 1 FROM public."HistorialPQRF" hd
             WHERE hd."IdPQRF" = p."IdPQRF"
               AND hd."TipoMovimiento" = 'REASIGNACION'
-              AND hd."IdUsuario" = :usuario
+              AND (hd."IdUsuario" = :usuario
+                   OR hd."Observacion" LIKE 'Reasignación administrativa SuperAdmin.%')
         ) AND EXISTS (
             SELECT 1 FROM public."ResponsableProcesoPQRF" rp
             WHERE rp."IdProcesoPQRF" = p."IdProcesoPQRF"
@@ -1067,7 +1068,8 @@ def _pqrf_visible_para_usuario(db: Session, id_pqrf: int, usuario: UUID):
                 SELECT 1 FROM public."HistorialPQRF" h
                 WHERE h."IdPQRF" = p."IdPQRF"
                   AND h."TipoMovimiento" = 'REASIGNACION'
-                  AND h."IdUsuario" = :usuario
+                  AND (h."IdUsuario" = :usuario
+                       OR h."Observacion" LIKE 'Reasignación administrativa SuperAdmin.%')
               )
         '''), {"id": id_pqrf, "usuario": usuario}).scalar_one_or_none()
         if delegado is None:
@@ -1661,6 +1663,232 @@ def _pqrf_superadmin(db: Session, current: dict) -> UUID:
     if autorizado is None:
         raise HTTPException(status_code=403, detail="Esta acción es exclusiva de SuperAdmin.")
     return usuario
+
+
+# Reasignación administrativa PQRF: exclusiva de SuperAdmin.
+# Conserva el proceso y correo originales, incluso en PQR externas.
+class ReasignacionAdministrativaPQRF(BaseModel):
+    id_usuario_destino: UUID
+    id_usuario_responsable_esperado: UUID | None
+    fecha_actualizacion_esperada: datetime | None
+    correo_destino_esperado: str = Field(min_length=3, max_length=320)
+    motivo: str = Field(min_length=5, max_length=1000)
+
+    @field_validator("motivo")
+    @classmethod
+    def validar_motivo_administrativo(cls, valor: str) -> str:
+        valor = valor.strip()
+        if len(valor) < 5:
+            raise ValueError("Indique un motivo de al menos cinco caracteres.")
+        return valor
+
+
+_PQRF_MARCA_REASIGNACION_ADMIN = "Reasignación administrativa SuperAdmin."
+
+
+def _pqrf_correo_reasignacion_valido(correo) -> bool:
+    return isinstance(correo, str) and bool(
+        re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", correo.strip())
+    )
+
+
+@router.get("/general/reasignacion/responsables")
+def responsables_reasignacion_administrativa_pqrf(
+    db: Session = Depends(get_db), current: dict = Depends(get_current_user),
+):
+    _pqrf_superadmin(db, current)
+    # Mismo catálogo que la reasignación operativa; sin asociaciones inventadas.
+    return [
+        {
+            **fila,
+            "correo": (fila.get("correo") or "").strip(),
+            "disponible": _pqrf_correo_reasignacion_valido(fila.get("correo")),
+        }
+        for fila in listar_responsables(db, current)
+    ]
+
+
+def _pqrf_datos_reasignacion_administrativa(
+    db: Session, id_pqrf: int, bloquear: bool = False,
+):
+    if id_pqrf <= 0:
+        raise HTTPException(status_code=422, detail="Identificador de PQRF no válido.")
+    consulta = '''
+        SELECT p."IdPQRF" AS id, p."Estado" AS estado, p."Activo" AS activo,
+               p."OrigenPQRF" AS origen_pqrf, p."FechaPQRF" AS fecha_pqrf,
+               p."FechaCreacion" AS fecha_creacion,
+               p."FechaActualizacion" AS fecha_actualizacion,
+               p."DescripcionPQRF" AS descripcion_pqrf,
+               p."IdProcesoPQRF" AS id_proceso_pqrf, pr."NombreProceso" AS proceso,
+               p."IdCorreoPQRF" AS id_correo_pqrf, co."Correo" AS correo_del_proceso,
+               p."IdUsuarioRegistro" AS id_usuario_registro,
+               ur."NombreUsuario" AS usuario_registro,
+               p."IdUsuarioResponsable" AS id_usuario_responsable,
+               ua."NombreUsuario" AS usuario_responsable,
+               ua."CorreoCorporativo" AS correo_responsable,
+               t."NombreTipo" AS tipo_pqrf,
+               p."NombreRemitente" AS nombre_remitente,
+               COALESCE(c."Nombre", p."NombreClienteExterno") AS cliente
+        FROM public."PQRF" p
+        JOIN public."ProcesoPQRF" pr ON pr."IdProcesoPQRF" = p."IdProcesoPQRF"
+        JOIN public."CorreoPQRF" co ON co."IdCorreoPQRF" = p."IdCorreoPQRF"
+        JOIN public."TipoPQRF" t ON t."IdTipoPQRF" = p."IdTipoPQRF"
+        JOIN public."Usuario" ur ON ur."IdUsuario" = p."IdUsuarioRegistro"
+        LEFT JOIN public."Usuario" ua ON ua."IdUsuario" = p."IdUsuarioResponsable"
+        LEFT JOIN public."Cliente" c ON c."IdCliente" = p."IdCliente"
+        WHERE p."IdPQRF" = :id
+    '''
+    if bloquear:
+        consulta += " FOR UPDATE OF p"
+    fila = db.execute(text(consulta), {"id": id_pqrf}).mappings().first()
+    if fila is None:
+        raise HTTPException(status_code=404, detail="PQRF no encontrada.")
+    return dict(fila)
+
+
+def _pqrf_bloqueo_reasignacion_administrativa(db: Session, registro: dict) -> str | None:
+    if not registro["activo"]:
+        return "La PQRF está inhabilitada."
+    if registro["estado"] != "ABIERTA":
+        return "Solo se pueden reasignar PQRF ABIERTAS."
+    if registro["origen_pqrf"] == "EXTERNA":
+        if registro["id_proceso_pqrf"] != _PROCESO_CALIDAD_PQRF:
+            return "La PQR externa no pertenece al proceso de Calidad."
+        # La respuesta externa ya exige Calidad activa. No trasladar un caso
+        # a un destino que no pueda completar el flujo de revisión y cierre.
+        calidad = db.execute(text('''
+            SELECT r."IdUsuarioResponsable" AS id, c."Correo" AS correo
+            FROM public."ResponsableProcesoPQRF" r
+            JOIN public."ProcesoPQRF" p ON p."IdProcesoPQRF" = r."IdProcesoPQRF"
+            JOIN public."CorreoPQRF" c ON c."IdCorreoPQRF" = p."IdCorreoPQRF"
+            JOIN public."Usuario" u ON u."IdUsuario" = r."IdUsuarioResponsable"
+            WHERE r."IdProcesoPQRF" = :proceso AND p."Activo" = TRUE
+              AND c."Activo" = TRUE
+              AND UPPER(TRIM(COALESCE(u."HashEstado", ''))) = 'ACTIVO'
+        '''), {"proceso": _PROCESO_CALIDAD_PQRF}).mappings().first()
+        if not calidad or not _pqrf_correo_reasignacion_valido(calidad["correo"]):
+            return "Calidad no tiene responsable y correo activos. Revise su configuración antes de reasignar la PQR externa."
+    return None
+
+
+@router.get("/general/reasignacion/{id_pqrf}")
+def detalle_reasignacion_administrativa_pqrf(
+    id_pqrf: int, db: Session = Depends(get_db), current: dict = Depends(get_current_user),
+):
+    _pqrf_superadmin(db, current)
+    registro = _pqrf_datos_reasignacion_administrativa(db, id_pqrf)
+    bloqueo = _pqrf_bloqueo_reasignacion_administrativa(db, registro)
+    historial = db.execute(text('''
+        SELECT h."IdHistorialPQRF" AS id,
+               h."TipoMovimiento" AS tipo_movimiento,
+               h."EstadoAnterior" AS estado_anterior,
+               h."EstadoNuevo" AS estado_nuevo,
+               h."Observacion" AS observacion,
+               h."FechaMovimiento" AS fecha_movimiento,
+               u."NombreUsuario" AS usuario_accion
+        FROM public."HistorialPQRF" h
+        JOIN public."Usuario" u ON u."IdUsuario" = h."IdUsuario"
+        WHERE h."IdPQRF" = :id
+          AND h."TipoMovimiento" = 'REASIGNACION'
+          AND h."Observacion" LIKE :marca
+        ORDER BY h."FechaMovimiento" DESC, h."IdHistorialPQRF" DESC
+    '''), {"id": id_pqrf, "marca": _PQRF_MARCA_REASIGNACION_ADMIN + "%"}).mappings().all()
+    for llave in ("id_usuario_registro", "id_usuario_responsable"):
+        if registro[llave] is not None:
+            registro[llave] = str(registro[llave])
+    return {
+        "registro": registro,
+        "puede_reasignar": bloqueo is None,
+        "motivo_bloqueo": bloqueo,
+        "historial": [dict(h) for h in historial],
+    }
+
+
+@router.patch("/general/reasignacion/{id_pqrf}")
+def reasignar_administrativamente_pqrf(
+    id_pqrf: int, datos: ReasignacionAdministrativaPQRF,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db), current: dict = Depends(get_current_user),
+):
+    usuario = _pqrf_superadmin(db, current)
+    try:
+        registro = _pqrf_datos_reasignacion_administrativa(db, id_pqrf, bloquear=True)
+        bloqueo = _pqrf_bloqueo_reasignacion_administrativa(db, registro)
+        if bloqueo:
+            raise HTTPException(status_code=409, detail=bloqueo)
+        if (registro["id_usuario_responsable"] != datos.id_usuario_responsable_esperado
+                or registro["fecha_actualizacion"] != datos.fecha_actualizacion_esperada):
+            raise HTTPException(status_code=409, detail="La PQRF cambió desde su consulta. Actualice el detalle antes de reasignar.")
+        if registro["id_usuario_responsable"] == datos.id_usuario_destino:
+            raise HTTPException(status_code=409, detail="La PQRF ya está asignada a ese usuario.")
+
+        destino = db.execute(text('''
+            SELECT "NombreUsuario" AS nombre, "CorreoCorporativo" AS correo
+            FROM public."Usuario"
+            WHERE "IdUsuario" = :id
+              AND UPPER(TRIM(COALESCE("HashEstado", ''))) = 'ACTIVO'
+            FOR SHARE
+        '''), {"id": datos.id_usuario_destino}).mappings().first()
+        if destino is None:
+            raise HTTPException(status_code=422, detail="El nuevo responsable no existe o está inactivo.")
+        destino = dict(destino)
+        if not _pqrf_correo_reasignacion_valido(destino["correo"]):
+            raise HTTPException(status_code=422, detail="El nuevo responsable no tiene un correo corporativo válido.")
+        destino["correo"] = destino["correo"].strip()
+        if destino["correo"] != datos.correo_destino_esperado.strip():
+            raise HTTPException(status_code=409, detail="El correo del responsable cambió. Actualice el catálogo y revise la reasignación.")
+
+        # ÚNICOS campos modificados. No modificar IdProcesoPQRF, IdCorreoPQRF,
+        # origen, estado, registrador, evidencias, respuestas ni datos del cliente.
+        db.execute(text('''
+            UPDATE public."PQRF"
+            SET "IdUsuarioResponsable" = :destino,
+                "FechaActualizacion" = CURRENT_TIMESTAMP
+            WHERE "IdPQRF" = :id
+        '''), {"id": id_pqrf, "destino": datos.id_usuario_destino})
+        observacion = (
+            f"{_PQRF_MARCA_REASIGNACION_ADMIN}\n"
+            f"Responsable anterior: {registro['usuario_responsable'] or 'SIN RESPONSABLE'} "
+            f"(ID usuario: {registro['id_usuario_responsable'] or 'SIN USUARIO'}).\n"
+            f"Correo anterior: {registro['correo_responsable'] or 'SIN CORREO'}.\n"
+            f"Nuevo responsable: {destino['nombre']} (ID usuario: {datos.id_usuario_destino}).\n"
+            f"Nuevo correo de notificación: {destino['correo']}.\n"
+            f"Proceso original conservado: {registro['proceso']} (ID {registro['id_proceso_pqrf']}).\n"
+            f"Motivo: {datos.motivo}"
+        )
+        db.execute(text('''
+            INSERT INTO public."HistorialPQRF" (
+                "IdPQRF", "IdUsuario", "TipoMovimiento",
+                "EstadoAnterior", "EstadoNuevo", "Observacion"
+            ) VALUES (:id, :usuario, 'REASIGNACION', 'ABIERTA', 'ABIERTA', :observacion)
+        '''), {"id": id_pqrf, "usuario": usuario, "observacion": observacion})
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Restricción de base de datos al reasignar la PQRF.") from exc
+    except Exception:
+        db.rollback()
+        raise
+
+    # Notificación interna existente, después del commit. No se encola ni se
+    # desencadena ningún mensaje externo al cliente por esta reasignación.
+    _programar_correo_pqrf(
+        background_tasks, id_pqrf, destino,
+        f"PQRF reasignada a tu cargo - N.º {id_pqrf}",
+        f"SuperAdmin te ha reasignado la PQRF N.º {id_pqrf}.\n"
+        "Consulta el caso en el módulo PQRF > PQRF asignadas del aplicativo.",
+    )
+    return {
+        "id": id_pqrf,
+        "estado": "ABIERTA",
+        "id_usuario_responsable": str(datos.id_usuario_destino),
+        "usuario_responsable": destino["nombre"],
+        "correo_responsable": destino["correo"],
+        "mensaje": "PQRF reasignada correctamente.",
+    }
 
 
 @router.get('/general/administracion/registros')

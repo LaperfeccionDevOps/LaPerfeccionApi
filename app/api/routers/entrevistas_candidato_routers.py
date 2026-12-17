@@ -308,7 +308,9 @@ def fetch_ultima_entrevista_por_registro(
     db: Session,
     id_registro_perso: int,
     id_vinculacion_laboral: int | None = None,
-    *, solo_neutral: bool = False,
+    *,
+    solo_sin_ciclo: bool = False,
+    solo_neutral: bool = False,
 ) -> dict[str, Any] | None:
     """
     Devuelve la entrevista más reciente del trabajador.
@@ -316,6 +318,7 @@ def fetch_ultima_entrevista_por_registro(
     Compatibilidad:
     - Si id_vinculacion_laboral es None, conserva el comportamiento legado.
     - Si se envía id_vinculacion_laboral, consulta únicamente ese ciclo.
+    - solo_sin_ciclo=True (QA) o solo_neutral=True (main) restringe al borrador sin vinculación.
 
     De esta forma un reintegro no reutiliza ni modifica una entrevista
     perteneciente a un ciclo anterior.
@@ -335,17 +338,20 @@ def fetch_ultima_entrevista_por_registro(
     where_parts = [where_fk]
     params: dict[str, Any] = {"id": id_registro_perso}
 
-    if (
-        id_vinculacion_laboral is not None
-        and "IdVinculacionLaboral" in ent_cols
-    ):
+    if (solo_sin_ciclo or solo_neutral) and id_vinculacion_laboral is not None:
+        raise HTTPException(409, "No se puede consultar un borrador sin ciclo y un ciclo laboral simultáneamente.")
+
+    if solo_sin_ciclo or solo_neutral:
+        if "IdVinculacionLaboral" not in ent_cols:
+            raise HTTPException(500, "No existe IdVinculacionLaboral en EntrevistaCandidato.")
+        where_parts.append('"IdVinculacionLaboral" IS NULL')
+    elif id_vinculacion_laboral is not None:
+        if "IdVinculacionLaboral" not in ent_cols:
+            raise HTTPException(500, "No existe IdVinculacionLaboral en EntrevistaCandidato.")
         where_parts.append(
             '"IdVinculacionLaboral" = :id_vinculacion_laboral'
         )
         params["id_vinculacion_laboral"] = id_vinculacion_laboral
-
-    if solo_neutral:
-        where_parts.append('"IdVinculacionLaboral" IS NULL')
 
     where_sql = " AND ".join(where_parts)
 
@@ -367,7 +373,8 @@ def validar_datos_personales_seleccion(db: Session, id_registro: int, ciclo: int
     filas = db.execute(text("""
         SELECT "FechaProceso", "TipoCargo", "AntecedentesMedicos", "HaTrabajadoAntesEnLaEmpresa"
         FROM public."DatosSeleccion"
-        WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" IS NOT DISTINCT FROM CAST(:ciclo AS bigint)
+        WHERE "IdRegistroPersonal" = :id
+          AND "IdVinculacionLaboral" IS NOT DISTINCT FROM CAST(:ciclo AS bigint)
         LIMIT 2
     """), {"id": id_registro, "ciclo": ciclo}).mappings().all()
     if len(filas) > 1:
@@ -404,31 +411,27 @@ def _contextos_neutrales(db: Session, id_registro: int):
 
 
 def contexto_academico_actual(db: Session, id_registro: int, ciclo: int | None = None):
-    persona = db.execute(text('SELECT 1 FROM public."RegistroPersonal" WHERE "IdRegistroPersonal" = :id FOR UPDATE'), {"id": id_registro}).first()
-    if not persona:
-        raise HTTPException(404, "Aspirante no encontrado.")
-    filas = db.execute(text("""
-        SELECT "IdVinculacionLaboral", "ContextoAcademicoSeleccion", "EstadoVinculacion"
-        FROM public."VinculacionLaboral"
-        WHERE "IdRegistroPersonal" = :id AND "EstadoVinculacion" IN ('EN_PROCESO', 'ACTIVO')
-        LIMIT 2 FOR UPDATE
-    """), {"id": id_registro}).mappings().all()
-    if len(filas) > 1:
-        raise HTTPException(409, "Existe más de una vinculación abierta.")
-    row = filas[0] if filas else None
-    if row:
-        if row["EstadoVinculacion"] != "EN_PROCESO" or (ciclo is not None and ciclo != row["IdVinculacionLaboral"]):
-            raise HTTPException(409, "No coincide el ciclo laboral abierto del candidato.")
-        ciclo_actual = row["IdVinculacionLaboral"]
-    else:
-        if ciclo is not None:
-            raise HTTPException(409, "No coincide el ciclo laboral abierto del candidato.")
-        row = _contextos_neutrales(db, id_registro)
-        ciclo_actual = None
-    contexto = (row["ContextoAcademicoSeleccion"] or "").strip()
+    # Reutiliza el flujo de Formación ya validado: bloquea RegistroPersonal,
+    # distingue aspirante nuevo de reintegro y protege ciclos/duplicados.
+    from api.routers.formacion_educacion_routers import _ciclo_seleccion
+
+    actual = _ciclo_seleccion(db, id_registro, bloquear=True)
+    id_actual = actual["IdVinculacionLaboral"]
+    if id_actual is None:
+        estado = db.execute(text("""
+            SELECT "IdEstadoProceso" FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :id
+        """), {"id": id_registro}).scalar()
+        # Compatibilidad con registros previos en 24 y con el estado 34.
+        # La transición a 24 sigue exigiendo empresa en aspirante_routers.
+        if estado not in (18, 19, 20, 21, 22, 24, 26, 27, 28, 34):
+            raise HTTPException(409, "El aspirante sin ciclo no se encuentra en un estado de Selección.")
+    if ciclo is not None and ciclo != id_actual:
+        raise HTTPException(status_code=409, detail="No coincide el ciclo laboral abierto del candidato.")
+    contexto = (actual["ContextoAcademicoSeleccion"] or "").strip()
     if not contexto:
-        raise HTTPException(422, "Guarde primero la descripción académica en Formación y Educación.")
-    return ciclo_actual, contexto
+        raise HTTPException(status_code=422, detail="Guarde primero la descripción académica en Formación y Educación.")
+    return id_actual, contexto
 
 
 def contexto_laboral_actual(db: Session, id_registro: int, ciclo: int | None) -> str:
@@ -490,13 +493,16 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
             )
 
         id_vinculacion_laboral, contexto = contexto_academico_actual(db, id_registro, payload.IdVinculacionLaboral)
+        # El formulario actualizado envía NULL explícito cuando está sin ciclo.
+        # No admitir un guardado desactualizado si se asignó empresa entretanto.
+        if ("IdVinculacionLaboral" in model_dump(payload, exclude_unset=True)
+                and payload.IdVinculacionLaboral != id_vinculacion_laboral):
+            raise HTTPException(409, "El ciclo laboral cambió. Vuelva a abrir el candidato.")
         validar_datos_personales_seleccion(db, id_registro, id_vinculacion_laboral)
         if "ContextoAcademicoSeleccion" not in ent_cols:
             raise HTTPException(status_code=500, detail="Falta la migración del contexto académico.")
 
-        if (
-            "IdVinculacionLaboral" not in ent_cols
-        ):
+        if "IdVinculacionLaboral" not in ent_cols:
             raise HTTPException(
                 status_code=500,
                 detail=(
@@ -517,11 +523,8 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
             if fk in ent_cols:
                 data_to_save[fk] = id_registro
 
-        if (
-            id_vinculacion_laboral is not None
-            and "IdVinculacionLaboral" in ent_cols
-        ):
-            data_to_save["IdVinculacionLaboral"] = id_vinculacion_laboral
+        # Persistir explícitamente NULL para el borrador neutral.
+        data_to_save["IdVinculacionLaboral"] = id_vinculacion_laboral
 
         # Autollenado (si existen columnas en EntrevistaCandidato)
         mapping_personal = {
@@ -609,7 +612,7 @@ def guardar(payload: EntrevistaGuardar, db: Session = Depends(get_db)):
             db,
             id_registro,
             id_vinculacion_laboral=id_vinculacion_laboral,
-            solo_neutral=id_vinculacion_laboral is None,
+            solo_sin_ciclo=id_vinculacion_laboral is None,
         )
 
         # ───────── UPDATE (última) ─────────
@@ -745,6 +748,7 @@ def listar_entrevistas_por_ciclos(
     Separa entrevistas por IdVinculacionLaboral:
     - actual: entrevista del ciclo laboral abierto más reciente.
     - historico: entrevistas de ciclos anteriores o legacy (NULL).
+    - Para aspirantes realmente nuevos sin ciclo, el borrador NULL es actual.
     """
     ent_cols = get_columns(db, ENT_SCHEMA, ENT_TABLE)
     fk_cols = get_ent_fk_columns(db)
@@ -807,23 +811,31 @@ def listar_entrevistas_por_ciclos(
         else None
     )
 
-    actual = [
-        entrevista
-        for entrevista in entrevistas
-        if (
-            id_actual is not None
-            and entrevista.get("IdVinculacionLaboral") == id_actual
-        )
-    ]
+    # El borrador de un aspirante nuevo no es una entrevista histórica.
+    # No aplicar esta regla a migrados, retirados ni antiguos trabajadores.
+    sin_ciclo_nuevo = False
+    if id_actual is None:
+        sin_ciclo_nuevo = bool(db.execute(text("""
+            SELECT EXISTS (
+                SELECT 1 FROM public."RegistroPersonal" rp
+                WHERE rp."IdRegistroPersonal" = :id
+                  AND rp."FechaIngresoHistorica" IS NULL
+                  AND rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 24, 26, 27, 28, 34)
+                  AND NOT EXISTS (SELECT 1 FROM public."VinculacionLaboral" vl
+                      WHERE vl."IdRegistroPersonal" = :id)
+                  AND NOT EXISTS (SELECT 1 FROM public."ContratacionBasica" cb
+                      WHERE cb."IdRegistroPersonal" = :id)
+                  AND NOT EXISTS (SELECT 1 FROM public."RetiroLaboral" rl
+                      WHERE rl."IdRegistroPersonal" = :id)
+            )
+        """), {"id": id_registro_perso}).scalar())
 
-    historico = [
-        entrevista
-        for entrevista in entrevistas
-        if (
-            id_actual is None
-            or entrevista.get("IdVinculacionLaboral") != id_actual
-        )
-    ]
+    def es_actual(entrevista):
+        return ((id_actual is not None or sin_ciclo_nuevo)
+                and entrevista.get("IdVinculacionLaboral") == id_actual)
+
+    actual = [entrevista for entrevista in entrevistas if es_actual(entrevista)]
+    historico = [entrevista for entrevista in entrevistas if not es_actual(entrevista)]
 
     return {
         "ok": True,

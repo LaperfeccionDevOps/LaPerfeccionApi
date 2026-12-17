@@ -8,7 +8,8 @@ No modifica Google Sheets.
 No ejecuta pagos.
 """
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+from copy import deepcopy
 
 from repositories.incapacidad_liquidacion_repo import (
     IncapacidadLiquidacionRepo,
@@ -734,11 +735,110 @@ class LiquidacionIncapacidadesService:
                 tipo=actual["TipoIncapacidad"], prorroga=actual["EsProrroga"],
                 dias_previos=dias_previos, reglas=reglas,
             )
+            ajuste = self.repo.obtener_ajuste_manual(id_incapacidad)
+            resultado = self.aplicar_ajuste(fuentes, dias_previos, resultado, ajuste)
             self.repo.validar_integridad(actual, resultado)
             return self.repo.guardar_liquidacion(
                 id_incapacidad, fuentes, resultado, usuario,
+                "AJUSTE MANUAL DE NOMINA" if ajuste is not None else
                 "Liquidacion inicial por aprobacion de Nomina",
             )
+
+    @staticmethod
+    def contexto_ajuste(fuentes, dias_previos):
+        actual = fuentes["incapacidad"]
+        salario = fuentes["salario"]
+        minimo = fuentes["minimo"]
+        return {
+            "version": "INC04-NOMINA-V1",
+            "persona": actual["IdRegistroPersonal"],
+            "inicio": str(actual["FechaInicio"]),
+            "fin": str(actual["FechaFinal"]),
+            "tipo": actual["TipoIncapacidad"],
+            "prorroga": actual["EsProrroga"],
+            "evento": actual["IdIncapacidadEvento"] if actual["EsProrroga"] else None,
+            "dias_previos": dias_previos,
+            "historial": salario["IdHistorialSalario"],
+            "ciclo": salario["IdVinculacionLaboral"],
+            "parametro": minimo["IdParametroSalarioMinimo"],
+            "salario": format(salario["SalarioBasico"], ".2f"),
+            "minimo": format(minimo["SalarioMinimo"], ".2f"),
+            "referencia": str(fuentes["FechaReferenciaSalarial"]),
+        }
+
+    def calcular_base_ajuste(self, id_incapacidad):
+        fuentes = self.repo.obtener_fuentes(id_incapacidad)
+        self.validar_fuentes(fuentes)
+        actual = fuentes["incapacidad"]
+        previos = self.obtener_dias_previos(fuentes)
+        original = calcular(
+            inicio=actual["FechaInicio"], fin=actual["FechaFinal"],
+            salario=fuentes["salario"]["SalarioBasico"],
+            minimo=fuentes["minimo"]["SalarioMinimo"],
+            tipo=actual["TipoIncapacidad"], prorroga=actual["EsProrroga"],
+            dias_previos=previos,
+            reglas=Reglas(tasa_eps=Decimal("0.6667"), piso_al_50=True,
+                          redondeo="TOTAL", version="INC04-NOMINA-V1"),
+        )
+        self.repo.validar_integridad(actual, original)
+        return fuentes, previos, original
+
+    def aplicar_ajuste(self, fuentes, dias_previos, original, ajuste):
+        if ajuste is None:
+            return original
+        if (ajuste["ContextoCalculo"] != self.contexto_ajuste(fuentes, dias_previos)
+                or ajuste["ValorEmpresaOriginal"] != original["ValorEmpresa"]
+                or ajuste["ValorEntidadOriginal"] != original["ValorEntidad"]):
+            raise ValueError("El ajuste manual esta desactualizado; vuelva a calcular y guardar")
+        empresa = self.repo.validar_valor_manual(ajuste["ValorEmpresaManual"])
+        entidad = self.repo.validar_valor_manual(ajuste["ValorEntidadManual"])
+        self.repo.validar_valor_manual(empresa + entidad)
+        resultado = deepcopy(original)
+        for campo, responsables, objetivo in (
+            ("ValorEmpresa", {"EMPRESA"}, empresa),
+            ("ValorEntidad", {"EPS", "ARL"}, entidad),
+        ):
+            if objetivo == original[campo]:
+                continue
+            tramos = [t for t in resultado["Detalle"] if t["ResponsablePago"] in responsables]
+            if not tramos:
+                raise ValueError("No se permite asignar valores a responsables sin dias")
+            # Distribucion proporcional al calculo original, con cierre exacto en centavos.
+            with localcontext() as ctx:
+                ctx.prec = 40
+                pesos = [t["ValorTramo"] for t in tramos]
+                if not sum(pesos):
+                    pesos = [Decimal(t["Dias"]) for t in tramos]
+                acumulado = Decimal(0)
+                asignado = Decimal(0)
+                for tramo, peso in zip(tramos, pesos):
+                    acumulado += peso
+                    parcial = (objetivo * acumulado / sum(pesos)).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    valor = parcial - asignado
+                    asignado = parcial
+                    tramo["ValorTramo"] = valor
+                    tramo["ValorDiarioAplicado"] = (valor / tramo["Dias"]).quantize(
+                        Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+                    if tramo["ValorDiarioAplicado"] > Decimal("9999999999.99999999"):
+                        raise ValueError("Valor diario fuera de rango")
+                    tramo["Observacion"] = "AJUSTE MANUAL DE NOMINA"
+            resultado[campo] = objetivo
+        self.repo.validar_integridad(fuentes["incapacidad"], resultado)
+        return resultado
+
+    def guardar_ajuste_preliminar(self, id_incapacidad, empresa, entidad, usuario):
+        self.repo._bloquear_ajuste_preliminar(id_incapacidad)
+        fuentes, previos, original = self.calcular_base_ajuste(id_incapacidad)
+        contexto = self.contexto_ajuste(fuentes, previos)
+        ajuste = {"ContextoCalculo": contexto,
+                  "ValorEmpresaOriginal": original["ValorEmpresa"],
+                  "ValorEntidadOriginal": original["ValorEntidad"],
+                  "ValorEmpresaManual": empresa, "ValorEntidadManual": entidad}
+        resultado = self.aplicar_ajuste(fuentes, previos, original, ajuste)
+        guardado = self.repo.guardar_ajuste_manual(
+            id_incapacidad, original, empresa, entidad, contexto, usuario)
+        return {"AjusteManual": guardado, "Resultado": resultado}
 
     def reliquidar(self, *args, **kwargs):
         raise ValueError(

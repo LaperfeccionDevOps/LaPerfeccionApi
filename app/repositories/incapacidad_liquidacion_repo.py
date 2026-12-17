@@ -5,6 +5,7 @@ La transaccion pertenece al servicio llamador.
 No ejecuta commit ni llamadas a servicios externos.
 """
 
+import json
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -53,6 +54,7 @@ class IncapacidadLiquidacionRepo:
                     "FechaInicio",
                     "FechaFinal",
                     "DiasIncapacidad",
+                    "Estado",
                     "TipoIncapacidad",
                     "EsProrroga",
                     "IdIncapacidadEvento"
@@ -702,6 +704,83 @@ class IncapacidadLiquidacionRepo:
     # 14. GUARDAR LIQUIDACION INICIAL
     # =====================================================
 
+    # 11.035: persistencia preliminar; no publica ni aprueba.
+    def obtener_ajuste_manual(self, id_incapacidad):
+        fila = self.db.execute(text('''
+            SELECT * FROM public."IncapacidadLiquidacionAjusteManual"
+            WHERE "IdIncapacidadTrabajador" = :id
+        '''), {"id": id_incapacidad}).mappings().one_or_none()
+        return dict(fila) if fila is not None else None
+
+    def _bloquear_ajuste_preliminar(self, id_incapacidad):
+        inicial = self._obtener_incapacidad_activa(id_incapacidad)
+        self.bloquear_trabajador(inicial["IdRegistroPersonal"])
+        actual = self.bloquear_incapacidad(id_incapacidad)
+        if actual["IdRegistroPersonal"] != inicial["IdRegistroPersonal"]:
+            raise ValueError("El trabajador de la incapacidad cambio")
+        if str(actual["Estado"] or "").strip().upper() != "REGISTRADA":
+            raise ValueError("El ajuste requiere una incapacidad registrada")
+        if self.obtener_historial_liquidaciones(id_incapacidad):
+            raise ValueError("La incapacidad ya tiene historial de liquidacion")
+        return actual
+
+    @staticmethod
+    def validar_valor_manual(valor):
+        if not isinstance(valor, Decimal) or not valor.is_finite():
+            raise ValueError("Valor monetario invalido")
+        if valor < 0 or valor > Decimal("99999999999999.99"):
+            raise ValueError("Valor monetario fuera de rango")
+        if valor != valor.quantize(Decimal("0.01")):
+            raise ValueError("Se permiten hasta dos decimales")
+        return valor
+
+    def guardar_ajuste_manual(self, id_incapacidad, original, empresa, entidad,
+                              contexto, usuario):
+        # El servicio llamador debe construir original y contexto en servidor,
+        # bajo los mismos bloqueos, nunca desde un resultado enviado por el cliente.
+        actual = self._bloquear_ajuste_preliminar(id_incapacidad)
+        self.validar_integridad(actual, original)
+        if original.get("VersionRegla") not in VERSIONES_REGLA_AUTORIZADAS:
+            raise ValueError("Regla financiera no autorizada")
+        empresa = self.validar_valor_manual(empresa)
+        entidad = self.validar_valor_manual(entidad)
+        self.validar_valor_manual(empresa + entidad)
+        if (not original["DiasEmpresa"] and empresa != 0
+                or not original["DiasEntidad"] and entidad != 0):
+            raise ValueError("No se permite asignar valores a responsables sin dias")
+        if not isinstance(usuario, str) or not usuario.strip() or len(usuario.strip()) > 150:
+            raise ValueError("Usuario de ajuste invalido")
+        if not isinstance(contexto, dict) or not contexto:
+            raise ValueError("Contexto de calculo obligatorio")
+        return self._una_fila('''
+            INSERT INTO public."IncapacidadLiquidacionAjusteManual" (
+                "IdIncapacidadTrabajador", "ValorEmpresaOriginal", "ValorEntidadOriginal",
+                "ValorEmpresaManual", "ValorEntidadManual", "ContextoCalculo",
+                "CreadoPor", "ActualizadoPor"
+            ) VALUES (:id, :original_empresa, :original_entidad, :empresa, :entidad,
+                      CAST(:contexto AS jsonb), :usuario, :usuario)
+            ON CONFLICT ("IdIncapacidadTrabajador") DO UPDATE SET
+                "ValorEmpresaOriginal" = EXCLUDED."ValorEmpresaOriginal",
+                "ValorEntidadOriginal" = EXCLUDED."ValorEntidadOriginal",
+                "ValorEmpresaManual" = EXCLUDED."ValorEmpresaManual",
+                "ValorEntidadManual" = EXCLUDED."ValorEntidadManual",
+                "ContextoCalculo" = EXCLUDED."ContextoCalculo",
+                "ActualizadoPor" = EXCLUDED."ActualizadoPor",
+                "FechaActualizacion" = NOW()
+            RETURNING *
+        ''', {"id": id_incapacidad,
+              "original_empresa": self.validar_valor_manual(original["ValorEmpresa"]),
+              "original_entidad": self.validar_valor_manual(original["ValorEntidad"]),
+              "empresa": empresa, "entidad": entidad,
+              "contexto": json.dumps(contexto, allow_nan=False), "usuario": usuario.strip()})
+
+    def eliminar_ajuste_manual(self, id_incapacidad):
+        self._bloquear_ajuste_preliminar(id_incapacidad)
+        self.db.execute(text('''
+            DELETE FROM public."IncapacidadLiquidacionAjusteManual"
+            WHERE "IdIncapacidadTrabajador" = :id
+        '''), {"id": id_incapacidad})
+
     def guardar_liquidacion(
         self, id_incapacidad, fuentes, resultado, usuario, motivo
     ):
@@ -855,6 +934,8 @@ class IncapacidadLiquidacionRepo:
             reglas=Reglas(tasa_eps=Decimal("0.6667"), piso_al_50=True,
                           redondeo="TOTAL", version=version_regla),
         )
+        ajuste = self.obtener_ajuste_manual(id_incapacidad)
+        esperado = servicio.aplicar_ajuste(actuales, dias_previos, esperado, ajuste)
         if resultado != esperado:
             raise ValueError("Resultado incompatible con las reglas financieras autorizadas")
 

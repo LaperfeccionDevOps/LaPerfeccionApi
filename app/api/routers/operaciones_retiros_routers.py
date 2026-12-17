@@ -80,14 +80,6 @@ TURNOS_RQ = {
     "ROTATIVO",
 }
 
-IDS_CIUDADES_RQ_PERSONAL_NUEVO = {
-    10,   # Bogotá D.C.
-    14,   # Cajica
-    29,   # Facatativa
-    33,   # Funza
-    62,   # Mosquera
-    103,  # Tocancipa
-}
 TIPO_DOCUMENTO_RQ_CARTA_RETIRO = "CARTA_RETIRO"
 
 
@@ -479,6 +471,123 @@ def _validar_perfil_rq(
         )
 
     return perfil
+
+
+
+def _listar_perfiles_rq_con_cargos(db: Session) -> list[dict]:
+    """Catálogo activo con IDs de los cargos permitidos para cada perfil."""
+    rows = db.execute(
+        text("""
+            SELECT
+                p."IdPerfilRQ",
+                p."CodigoPerfil",
+                p."DescripcionPerfil",
+                p."Genero",
+                p."NivelEscolaridad",
+                p."Observaciones",
+                ARRAY(
+                    SELECT r."IdCargo"
+                    FROM public."CargoPerfilRQ" r
+                    JOIN public."Cargo" c ON c."IdCargo" = r."IdCargo"
+                    WHERE r."IdPerfilRQ" = p."IdPerfilRQ"
+                      AND r."Activo" = true
+                      AND COALESCE(c."Activo", true) = true
+                    ORDER BY r."IdCargo"
+                ) AS "IdsCargo"
+            FROM public."PerfilRQ" p
+            WHERE COALESCE(p."Activo", true) = true
+            ORDER BY p."CodigoPerfil" ASC, p."IdPerfilRQ" ASC;
+        """)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def _validar_relacion_cargo_perfil_rq(
+    db: Session,
+    id_cargo: int,
+    id_perfil_rq: int,
+):
+    """No admitir un perfil fuera de las asociaciones activas del cargo."""
+    relacion = db.execute(
+        text("""
+            SELECT 1
+            FROM public."CargoPerfilRQ" r
+            JOIN public."Cargo" c ON c."IdCargo" = r."IdCargo"
+            JOIN public."PerfilRQ" p ON p."IdPerfilRQ" = r."IdPerfilRQ"
+            WHERE r."IdCargo" = :id_cargo
+              AND r."IdPerfilRQ" = :id_perfil_rq
+              AND r."Activo" = true
+              AND COALESCE(c."Activo", true) = true
+              AND COALESCE(p."Activo", true) = true
+            LIMIT 1;
+        """),
+        {"id_cargo": id_cargo, "id_perfil_rq": id_perfil_rq},
+    ).first()
+    if not relacion:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El perfil seleccionado no está habilitado para el cargo de esta requisición.",
+        )
+
+
+def _puede_conservar_perfil_rq_existente(rq, id_cargo, id_perfil_rq) -> bool:
+    """Conservar solo el mismo perfil previamente guardado para el mismo cargo.
+
+    Un borrador antiguo puede no tener IdCargo persistido (se derivaba del
+    trabajador). Nunca se autoriza otro perfil ni otro cargo por esta excepción.
+    """
+    return bool(
+        rq
+        and id_cargo is not None
+        and id_perfil_rq is not None
+        and rq.get("RequiereReemplazo")
+        and rq.get("IdPerfilRQ") == id_perfil_rq
+        and (rq.get("IdCargo") is None or rq.get("IdCargo") == id_cargo)
+    )
+
+
+def _obtener_rq_perfil_existente(db: Session, id_retiro_laboral: int):
+    """Última RQ activa del retiro: el mismo registro que se usa al guardar."""
+    return db.execute(
+        text("""
+            SELECT "IdRQOperaciones", "EnviadoRRLL", "IdCargo",
+                   "IdPerfilRQ", "RequiereReemplazo"
+            FROM public."RQOperaciones"
+            WHERE "IdRetiroLaboral" = :id_retiro_laboral
+              AND COALESCE("Activo", true) = true
+            ORDER BY "IdRQOperaciones" DESC
+            LIMIT 1;
+        """),
+        {"id_retiro_laboral": id_retiro_laboral},
+    ).mappings().first()
+
+
+def _obtener_cargo_retiro_para_perfiles(db: Session, id_retiro_laboral: int):
+    """Consulta de solo lectura. Deriva el cargo igual que guardar_rq_operaciones."""
+    row = db.execute(
+        text("""
+            SELECT acc."IdCargo", c."NombreCargo"
+            FROM public."RetiroLaboral" rl
+            LEFT JOIN LATERAL (
+                SELECT x."IdCargo"
+                FROM public."AsignacionCargoCliente" x
+                WHERE x."IdRegistroPersonal" = rl."IdRegistroPersonal"
+                  AND x."IdCargo" IS NOT NULL
+                ORDER BY x."FechaActualizacion" DESC NULLS LAST,
+                         x."FechaCreacion" DESC NULLS LAST,
+                         x."IdAsignacionCargoCliente" DESC
+                LIMIT 1
+            ) acc ON true
+            LEFT JOIN public."Cargo" c ON c."IdCargo" = acc."IdCargo"
+            WHERE rl."IdRetiroLaboral" = :id_retiro_laboral
+              AND COALESCE(rl."Activo", true) = true
+            LIMIT 1;
+        """),
+        {"id_retiro_laboral": id_retiro_laboral},
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="No se encontró el retiro activo.")
+    return row
 
 
 def _obtener_contexto_retiro_rq(
@@ -875,8 +984,27 @@ def _guardar_adjunto_rq(
     return id_adjunto, ruta_fisica
 
 
+def _datos_radicado_rq(consecutivo) -> dict:
+    # El mismo consecutivo funcional que usa Selección. No generar otro número
+    # ni sustituir el PK: el consecutivo se asigna por las reglas de la BD.
+    numero = int(consecutivo) if consecutivo is not None else None
+    return {
+        "ConsecutivoRQ": numero,
+        "CodigoRQ": f"RQ-GTH-{numero}" if numero is not None else None,
+    }
+
+
+def _consultar_radicado_rq(db: Session, id_rq: int) -> dict:
+    consecutivo = db.execute(
+        text('SELECT "ConsecutivoRQ" FROM public."RQOperaciones" WHERE "IdRQOperaciones" = :id'),
+        {"id": id_rq},
+    ).scalar_one()
+    return _datos_radicado_rq(consecutivo)
+
+
 def _serializar_rq(row) -> dict:
     return {
+        **_datos_radicado_rq(row.get("ConsecutivoRQ")),
         "IdRQOperaciones": int(row["IdRQOperaciones"]),
         "TipoRQ": row.get("TipoRQ"),
         "CantidadSolicitada": int(row.get("CantidadSolicitada") or 1),
@@ -2124,6 +2252,8 @@ def listar_procesos_abiertos_operaciones(
                 psd."EstadoPazYSalvo",
 
                 rq."IdRQOperaciones",
+                rq."ConsecutivoRQ",
+                rq."EnviadoSeleccion",
                 rq."TipoNotificacion",
                 rq."RequiereReemplazo",
                 rq."EstadoRQ",
@@ -2159,6 +2289,8 @@ def listar_procesos_abiertos_operaciones(
             LEFT JOIN LATERAL (
                 SELECT
                     rqo."IdRQOperaciones",
+                    rqo."ConsecutivoRQ",
+                    rqo."EnviadoSeleccion",
                     rqo."TipoNotificacion",
                     rqo."RequiereReemplazo",
                     rqo."EstadoRQ",
@@ -2210,6 +2342,8 @@ def listar_procesos_abiertos_operaciones(
                 if row["IdRQOperaciones"] is not None
                 else None
             ),
+            **_datos_radicado_rq(row.get("ConsecutivoRQ")),
+            "EnviadoSeleccion": bool(row.get("EnviadoSeleccion")),
             "TipoNotificacion": row["TipoNotificacion"],
             "RequiereReemplazo": (
                 bool(row["RequiereReemplazo"])
@@ -3401,8 +3535,12 @@ def _validar_ciudad_rq_personal_nuevo(db: Session, id_ciudad: int):
                 c."IdCiudad",
                 c."Nombre" AS "NombreCiudad"
             FROM public."Ciudad" c
+            INNER JOIN public."CiudadRQPersonalNuevo" crq
+                ON crq."IdCiudad" = c."IdCiudad"
             WHERE c."IdCiudad" = :id_ciudad
               AND COALESCE(c."Estado", true) = true
+              AND crq."Activo" = true
+              AND TRIM(COALESCE(c."Nombre", '')) <> ''
             LIMIT 1;
         """),
         {"id_ciudad": id_ciudad},
@@ -3411,16 +3549,7 @@ def _validar_ciudad_rq_personal_nuevo(db: Session, id_ciudad: int):
     if not row:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La ciudad seleccionada no existe o está inactiva.",
-        )
-
-    if int(row["IdCiudad"]) not in IDS_CIUDADES_RQ_PERSONAL_NUEVO:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "La ciudad seleccionada no está habilitada para RQ de personal nuevo. "
-                "Seleccione una ciudad disponible o utilice la opción OTRO."
-            ),
+            detail="La ciudad seleccionada no existe, está inactiva o no está habilitada para RQ de personal nuevo.",
         )
 
     return row
@@ -3544,20 +3673,7 @@ def obtener_catalogos_rq_personal_nuevo(
         """)
     ).mappings().all()
 
-    perfiles = db.execute(
-        text("""
-            SELECT
-                p."IdPerfilRQ",
-                p."CodigoPerfil",
-                p."DescripcionPerfil",
-                p."Genero",
-                p."NivelEscolaridad",
-                p."Observaciones"
-            FROM public."PerfilRQ" p
-            WHERE COALESCE(p."Activo", true) = true
-            ORDER BY p."IdPerfilRQ" ASC;
-        """)
-    ).mappings().all()
+    perfiles = _listar_perfiles_rq_con_cargos(db)
 
     ciudades = db.execute(
         text("""
@@ -3567,7 +3683,10 @@ def obtener_catalogos_rq_personal_nuevo(
             FROM public."Ciudad" c
             WHERE COALESCE(c."Estado", true) = true
               AND TRIM(COALESCE(c."Nombre", '')) <> ''
-              AND c."IdCiudad" IN (10, 14, 29, 33, 62, 103)
+              AND EXISTS (
+                  SELECT 1 FROM public."CiudadRQPersonalNuevo" crq
+                  WHERE crq."IdCiudad" = c."IdCiudad" AND crq."Activo" = true
+              )
             ORDER BY c."Nombre" ASC;
         """)
     ).mappings().all()
@@ -3629,7 +3748,6 @@ def obtener_catalogos_rq_personal_nuevo(
                 for row in motivos
                 if bool(row["ActivoCatalogo"])
             ],
-            "Turnos": sorted(TURNOS_RQ),
         },
     }
 
@@ -3643,7 +3761,7 @@ def crear_rq_personal_nuevo(
     IdCiudad: str | None = Form(None),
     CiudadOtra: str | None = Form(None),
     IdTipoContrato: int = Form(...),
-    Turno: str = Form(...),
+    DuracionContratoMeses: int | None = Form(None),
     IdMotivoVacanteRQ: int = Form(...),
     CantidadSolicitada: int = Form(...),
     IdEmpresaContratante: int = Form(...),
@@ -3667,12 +3785,13 @@ def crear_rq_personal_nuevo(
                 detail="La cantidad solicitada debe ser mayor que cero.",
             )
 
-        turno = _normalizar_opcion(Turno, "Turno", TURNOS_RQ)
+        turno = None  # El horario no aplica a nuevas requisiciones de personal.
         observacion_cliente = _normalizar_texto_opcional(ObservacionCliente)
 
         cliente = _validar_cliente(db, IdCliente)
         cargo = _validar_cargo_rq_personal_nuevo(db, IdCargo)
         perfil = _validar_perfil_rq(db, IdPerfilRQ)
+        _validar_relacion_cargo_perfil_rq(db, IdCargo, IdPerfilRQ)
         empresa_contratante = _validar_empresa_contratante_rq_personal_nuevo(
             db, IdEmpresaContratante
         )
@@ -3730,6 +3849,10 @@ def crear_rq_personal_nuevo(
             db,
             IdTipoContrato,
         )
+        if IdTipoContrato == 2 and DuracionContratoMeses not in (2, 4, 6, 12):
+            raise HTTPException(400, "Seleccione una duración de 2, 4, 6 o 12 meses.")
+        if IdTipoContrato != 2 and DuracionContratoMeses is not None:
+            raise HTTPException(400, "La duración solo aplica a término fijo.")
         motivo = _validar_motivo_vacante_rq_personal_nuevo(
             db,
             IdMotivoVacanteRQ,
@@ -3767,6 +3890,7 @@ def crear_rq_personal_nuevo(
                     "FechaEnvioSeleccion",
                     "IdCiudad",
                     "IdTipoContrato",
+                    "DuracionContratoMeses",
                     "CargoAprobadoPlanta",
                     "IdMotivoVacanteRQ",
                     "IdEmpresaContratante"
@@ -3801,6 +3925,7 @@ def crear_rq_personal_nuevo(
                     CURRENT_TIMESTAMP,
                     :id_ciudad,
                     :id_tipo_contrato,
+                    :duracion_contrato_meses,
                     :cargo_aprobado_planta,
                     :id_motivo_vacante_rq,
                     :id_empresa_contratante
@@ -3819,12 +3944,14 @@ def crear_rq_personal_nuevo(
                 "cantidad_solicitada": CantidadSolicitada,
                 "id_ciudad": id_ciudad_guardar,
                 "id_tipo_contrato": IdTipoContrato,
+                "duracion_contrato_meses": DuracionContratoMeses,
                 "cargo_aprobado_planta": CargoAprobadoPlanta,
                 "id_motivo_vacante_rq": IdMotivoVacanteRQ,
                 "id_empresa_contratante": IdEmpresaContratante,
             },
         ).scalar_one()
 
+        radicado = _consultar_radicado_rq(db, id_rq_operaciones)
         db.commit()
 
         return {
@@ -3832,6 +3959,7 @@ def crear_rq_personal_nuevo(
             "message": "La requisición de personal fue enviada correctamente a Selección.",
             "data": {
                 "IdRQOperaciones": int(id_rq_operaciones),
+                **radicado,
                 "TipoRQ": "PERSONAL_NUEVO",
                 "IdCliente": int(IdCliente),
                 "NombreCliente": str(cliente["NombreCliente"] or "").strip(),
@@ -3842,6 +3970,7 @@ def crear_rq_personal_nuevo(
                 "IdCiudad": id_ciudad_guardar,
                 "NombreCiudad": nombre_ciudad_guardar,
                 "IdTipoContrato": int(IdTipoContrato),
+                "DuracionContratoMeses": DuracionContratoMeses,
                 "TipoContrato": tipo_contrato["Descripcion"],
                 "CargoAprobadoPlanta": bool(CargoAprobadoPlanta),
                 "Turno": turno,
@@ -3885,6 +4014,7 @@ def listar_rq_personal_nuevo_operaciones(
         text("""
             SELECT
                 rq."IdRQOperaciones",
+                rq."ConsecutivoRQ",
                 rq."IdCliente",
                 c."Nombre" AS "NombreCliente",
                 rq."IdEmpresaContratante",
@@ -3959,6 +4089,7 @@ def listar_rq_personal_nuevo_operaciones(
         cubierta = int(row["CantidadCubierta"] or 0)
         data.append({
             **dict(row),
+            **_datos_radicado_rq(row.get("ConsecutivoRQ")),
             "IdRQOperaciones": int(row["IdRQOperaciones"]),
             "CantidadSolicitada": solicitada,
             "CantidadCubierta": cubierta,
@@ -4000,37 +4131,34 @@ def obtener_ciudad_rq_trabajador(
 
 @router.get("/rq/perfiles")
 def listar_perfiles_rq(
+    id_retiro_laboral: int | None = None,
     db: Session = Depends(get_db),
     current=Depends(require_operaciones_retiros),
 ):
-    rows = db.execute(
-        text("""
-            SELECT
-                "IdPerfilRQ",
-                "CodigoPerfil",
-                "DescripcionPerfil",
-                "Genero",
-                "NivelEscolaridad",
-                "Observaciones"
-            FROM public."PerfilRQ"
-            WHERE COALESCE("Activo", true) = true
-            ORDER BY "IdPerfilRQ" ASC;
-        """)
-    ).mappings().all()
+    # Sin retiro conserva el contrato previo (catálogo completo).
+    perfiles = _listar_perfiles_rq_con_cargos(db)
+    if id_retiro_laboral is None:
+        return {"success": True, "data": perfiles}
+
+    # Una RQ de reemplazo usa el cargo derivado del trabajador saliente.
+    # No se confía en un IdCargo enviado desde el frontend.
+    cargo = _obtener_cargo_retiro_para_perfiles(db, id_retiro_laboral)
+    id_cargo = cargo["IdCargo"]
+    rq = _obtener_rq_perfil_existente(db, id_retiro_laboral)
+    permitidos = []
+    for perfil in perfiles:
+        vinculacion_activa = id_cargo is not None and id_cargo in perfil["IdsCargo"]
+        historico = not vinculacion_activa and _puede_conservar_perfil_rq_existente(
+            rq, id_cargo, perfil["IdPerfilRQ"]
+        )
+        if vinculacion_activa or historico:
+            permitidos.append({**perfil, "PerfilHistorico": historico})
 
     return {
         "success": True,
-        "data": [
-            {
-                "IdPerfilRQ": int(row["IdPerfilRQ"]),
-                "CodigoPerfil": row["CodigoPerfil"],
-                "DescripcionPerfil": row["DescripcionPerfil"],
-                "Genero": row["Genero"],
-                "NivelEscolaridad": row["NivelEscolaridad"],
-                "Observaciones": row["Observaciones"],
-            }
-            for row in rows
-        ],
+        "data": permitidos,
+        "IdCargo": id_cargo,
+        "NombreCargo": cargo["NombreCargo"],
     }
 
 
@@ -4225,19 +4353,7 @@ async def guardar_rq_operaciones(
             else "PENDIENTE_OPERACIONES"
         )
 
-        rq_existente = db.execute(
-            text("""
-                SELECT
-                    "IdRQOperaciones",
-                    "EnviadoRRLL"
-                FROM public."RQOperaciones"
-                WHERE "IdRetiroLaboral" = :id_retiro_laboral
-                  AND COALESCE("Activo", true) = true
-                ORDER BY "IdRQOperaciones" DESC
-                LIMIT 1;
-            """),
-            {"id_retiro_laboral": IdRetiroLaboral},
-        ).mappings().first()
+        rq_existente = _obtener_rq_perfil_existente(db, IdRetiroLaboral)
 
         if rq_existente and bool(rq_existente["EnviadoRRLL"]):
             raise HTTPException(
@@ -4265,6 +4381,14 @@ async def guardar_rq_operaciones(
             id_tipo_contrato_reemplazo = _contrato_original_para_reemplazo(db, int(contexto["IdRegistroPersonal"]))
             if contexto["IdCargo"] is None or contexto["IdCliente"] is None:
                 raise HTTPException(status_code=409, detail="Faltan cargo o cliente del trabajador saliente para generar el reemplazo.")
+            id_cargo_reemplazo = int(contexto["IdCargo"])
+            id_perfil_reemplazo = int(datos["IdPerfilRQ"])
+            if not _puede_conservar_perfil_rq_existente(
+                rq_existente, id_cargo_reemplazo, id_perfil_reemplazo
+            ):
+                _validar_relacion_cargo_perfil_rq(
+                    db, id_cargo_reemplazo, id_perfil_reemplazo
+                )
 
         parametros_rq = {
             "id_tipo_contrato": id_tipo_contrato_reemplazo,
@@ -4470,6 +4594,7 @@ async def guardar_rq_operaciones(
                 carpeta_rq=carpeta_rq,
             )
 
+        radicado = _consultar_radicado_rq(db, id_rq_operaciones)
         db.commit()
 
         # Si Operaciones confirma que NO requiere reemplazo y el Paz y Salvo
@@ -4550,6 +4675,7 @@ async def guardar_rq_operaciones(
             ),
             "data": {
                 "IdRQOperaciones": int(id_rq_operaciones),
+                **radicado,
                 "IdRetiroLaboral": IdRetiroLaboral,
                 "IdPazYSalvo": IdPazYSalvo,
                 "IdRegistroPersonal": int(
@@ -4792,6 +4918,7 @@ def enviar_rq_retiro_a_rrll(
             },
         )
 
+        radicado = _consultar_radicado_rq(db, contexto["IdRQOperaciones"])
         db.commit()
 
         return {
@@ -4803,6 +4930,7 @@ def enviar_rq_retiro_a_rrll(
             "data": {
                 "IdRetiroLaboral": int(contexto["IdRetiroLaboral"]),
                 "IdRQOperaciones": int(contexto["IdRQOperaciones"]),
+                **radicado,
                 "IdPazYSalvo": int(contexto["IdPazYSalvo"]),
                 "IdRegistroPersonal": int(contexto["IdRegistroPersonal"]),
                 "EstadoRQ": "ENVIADO_RRLL",
