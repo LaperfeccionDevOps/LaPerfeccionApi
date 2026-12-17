@@ -1663,3 +1663,9 @@ def enviar_confirmacion_ganada(
     # Acción explícita para cierres existentes o fallos seguros. No permite
     # cambiar destinatarios ni reenviar una confirmación ya aceptada por SMTP.
     return _enviar_confirmacion_ganada(db, id_lead, current["usuario"])
+
+
+# 05.003 - Indicadores comerciales (solo lectura).
+from api.routers.comercial_indicadores import router as router_indicadores
+
+router.include_router(router_indicadores)
