@@ -14,7 +14,7 @@ from infrastructure.security.auth_dependencies import get_current_user
 # ============================================================
 
 ROL_SUPER_ADMIN = 5
-ROL_COMERCIAL = 21
+NOMBRE_ROL_COMERCIAL = "Comercial"
 
 PERMISO_COMERCIAL_LEAD_CREAR = "COMERCIAL_LEAD_CREAR"
 
@@ -33,6 +33,22 @@ def _obtener_roles_ids(current: dict) -> set[int]:
             continue
 
     return roles_ids
+
+
+def _es_rol_comercial(roles_ids: set[int], db: Session) -> bool:
+    if not roles_ids:
+        return False
+
+    ids_comercial = db.execute(
+        text("""
+            SELECT "IdRol"
+            FROM public."Roles"
+            WHERE "NombreRol" = :nombre_rol
+        """),
+        {"nombre_rol": NOMBRE_ROL_COMERCIAL},
+    ).scalars().all()
+
+    return len(ids_comercial) == 1 and ids_comercial[0] in roles_ids
 
 
 def _validar_usuario_activo(current: dict):
@@ -100,7 +116,7 @@ def obtener_permisos_comercial(
     roles_ids = _obtener_roles_ids(current)
 
     es_super_admin = ROL_SUPER_ADMIN in roles_ids
-    es_comercial = ROL_COMERCIAL in roles_ids
+    es_comercial = _es_rol_comercial(roles_ids, db)
 
     # SuperAdmin tiene acceso exclusivamente de consulta.
     # Esta restriccion prevalece sobre otros roles o permisos.
