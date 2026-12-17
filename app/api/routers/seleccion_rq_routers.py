@@ -758,6 +758,23 @@ def _validar_rq(db: Session, id_rq_operaciones: int, *, solo_consulta: bool = Fa
 
 
 
+def _pdf_contiene_logo_empresa(lector, imagen) -> bool:
+    """Reconoce el logo existente por pixeles, no por nombre o dimensiones solas."""
+    from PIL import Image, ImageChops, ImageStat
+
+    referencia = Image.frombytes("RGB", imagen.getSize(), imagen.getRGBData())
+    for pagina in lector.pages:
+        for recurso in pagina.images:
+            candidata = recurso.image
+            if candidata is None or candidata.size != referencia.size:
+                continue
+            diferencia = ImageChops.difference(candidata.convert("RGB"), referencia)
+            # Tolera una recompresion JPEG leve del generador HTML.
+            if max(ImageStat.Stat(diferencia).rms) <= 5.0:
+                return True
+    return False
+
+
 def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                                                id_ciclo: int, id_empresa: int) -> None:
     """Actualiza presentacion de PDFs iniciales sin reconstruir su contenido.
@@ -888,6 +905,8 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
             marca_empresa = (lector.metadata or {}).get("/ALPSeleccionEmpresa")
             if marca_empresa == str(id_empresa):
                 continue
+            if marca_empresa and marca_empresa != str(id_empresa):
+                raise ValueError("PDF marcado para otra empresa; requiere revision")
             if lector.attachments:
                 # Los PDF producidos por la version anterior ya tienen logo.
                 # No superponer otro ni modificar adjuntos desconocidos.
@@ -895,6 +914,10 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
                         set(lector.attachments.keys()) == {"original_sin_modificar.pdf"}):
                     continue
                 raise ValueError("PDF con adjuntos previos o empresa diferente; requiere revision")
+            # Compatibilidad con PDFs anteriores sin marca: si el logo de
+            # esta empresa ya existe, conservar los bytes y la presentacion.
+            if _pdf_contiene_logo_empresa(lector, imagen):
+                continue
             escritor = PdfWriter()
             for pagina in lector.pages:
                 anotaciones = pagina.get("/Annots")
