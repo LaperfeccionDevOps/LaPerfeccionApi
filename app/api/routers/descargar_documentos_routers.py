@@ -700,6 +700,7 @@ async def generar_documento_pdf_interno(
 ):
     """Genera el PDF con la sesión del llamador, sin commit independiente."""
 
+    empresa = None
     # VAL-04.1: el registro inicial todavía no tiene persona ni RQ.
     # Esta excepción aplica exclusivamente al tratamiento de datos inicial.
     if (
@@ -807,6 +808,20 @@ async def generar_documento_pdf_interno(
     }
 
     resultado = await html_to_pdf_base64(html_request)
+    # Marcar exclusivamente documentos con logo corporativo realmente incluido.
+    # Los documentos neutros siguen disponibles para la asignacion posterior.
+    if (isinstance(resultado, dict) and resultado.get("pdf_base64")
+            and empresa and not empresa.get("SinAsignar") and empresa.get("Logo")
+            and datos_documento.get("LOGO")
+            and datos_documento["LOGO"] in html_modificado):
+        from io import BytesIO
+        from pypdf import PdfReader, PdfWriter
+        lector = PdfReader(BytesIO(base64.b64decode(resultado["pdf_base64"])))
+        escritor = PdfWriter(clone_from=lector)
+        escritor.add_metadata({"/ALPSeleccionEmpresa": str(empresa["IdEmpresaContratante"])})
+        salida = BytesIO()
+        escritor.write(salida)
+        resultado["pdf_base64"] = base64.b64encode(salida.getvalue()).decode("ascii")
     if estricto and isinstance(resultado, JSONResponse):
         raise HTTPException(status_code=resultado.status_code, detail="No se pudo generar el PDF de Selección.")
     return resultado
