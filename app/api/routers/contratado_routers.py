@@ -201,6 +201,114 @@ def _asegurar_vinculacion_antes_de_contratar(
     }
 
 
+def _validar_empresa_para_contratar(db: Session, id_registro: int) -> dict:
+    """Bloquea el botón C si no hay un único ciclo EN_PROCESO con empresa activa."""
+    ciclos = db.execute(text("""
+        SELECT v."IdVinculacionLaboral", v."NumeroCiclo", v."TipoVinculacion",
+               v."EstadoVinculacion", v."IdEmpresaContratante",
+               COALESCE(e."Activo", FALSE) AS "EmpresaActiva"
+        FROM public."VinculacionLaboral" v
+        LEFT JOIN public."EmpresaContratante" e
+          ON e."IdEmpresaContratante" = v."IdEmpresaContratante"
+        WHERE v."IdRegistroPersonal" = :id
+          AND v."EstadoVinculacion" IN ('EN_PROCESO', 'ACTIVO')
+        ORDER BY v."NumeroCiclo" DESC, v."IdVinculacionLaboral" DESC
+        LIMIT 2 FOR UPDATE OF v
+    """), {"id": id_registro}).mappings().all()
+    if len(ciclos) > 1:
+        raise HTTPException(409, "Existe más de una vinculación abierta. Revise el ciclo laboral antes de contratar.")
+    if not ciclos or not ciclos[0]["IdEmpresaContratante"]:
+        raise HTTPException(
+            409,
+            "No es posible marcar como Contratado. El candidato no tiene una empresa contratante asignada. "
+            "Solicite la asignación de la empresa (ALP o Mantener Ingeniería). "
+            "La información guardada se conserva y el candidato permanece en Avanza a Contratación.",
+        )
+    ciclo = ciclos[0]
+    if not ciclo["EmpresaActiva"]:
+        raise HTTPException(409, "No es posible marcar como Contratado. La empresa contratante asignada no está activa.")
+    if ciclo["EstadoVinculacion"] != "EN_PROCESO" or ciclo["TipoVinculacion"] not in ("NUEVO", "REINTEGRO"):
+        raise HTTPException(409, "No hay un ciclo EN_PROCESO válido para formalizar la contratación.")
+    return dict(ciclo)
+
+
+def _asociar_datos_primer_ciclo_tardio(db: Session, id_registro: int, ciclo: dict) -> None:
+    """Conserva preparación sin empresa al formalizar el primer ciclo NUEVO.
+
+    No toca reintegros, contratados históricos ni los bytes de documentos
+    de Contratación. ContratacionBasica permanece por IdRegistroPersonal.
+    """
+    if ciclo["NumeroCiclo"] != 1 or ciclo["TipoVinculacion"] != "NUEVO":
+        return
+    params = {"id": id_registro, "ciclo": ciclo["IdVinculacionLaboral"]}
+    seguro = db.execute(text("""
+        SELECT NOT EXISTS (
+            SELECT 1 FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" <> :ciclo
+        ) AND NOT EXISTS (
+            SELECT 1 FROM public."RetiroLaboral" WHERE "IdRegistroPersonal" = :id
+        ) AND NOT EXISTS (
+            SELECT 1 FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :id AND "FechaIngresoHistorica" IS NOT NULL
+        ) AND NOT EXISTS (
+            SELECT 1 FROM public."HistorialEstadoContratacion"
+            WHERE "IdRegistroPersonal" = :id AND ("EstadoNuevo" = 25 OR "EstadoAnterior" = 25)
+        )
+    """), params).scalar()
+    if not seguro:
+        return
+
+    pendiente_seleccion = db.execute(text("""
+        SELECT EXISTS (
+            SELECT 1 FROM public."DatosSeleccion"
+            WHERE "IdRegistroPersonal" = :id AND "IdVinculacionLaboral" IS NULL
+        ) OR EXISTS (
+            SELECT 1 FROM public."RelacionTipoDocumentacion" r
+            JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
+            WHERE r."IdRegistroPersonal" = :id AND r."IdVinculacionLaboral" IS NULL
+              AND d."IdTipoDocumentacion" IN (67, 68, 73)
+        )
+    """), params).scalar()
+    if pendiente_seleccion:
+        from api.routers.seleccion_rq_routers import _actualizar_logos_documentos_primer_ciclo
+        _actualizar_logos_documentos_primer_ciclo(
+            db, id_registro, int(ciclo["IdVinculacionLaboral"]),
+            int(ciclo["IdEmpresaContratante"]),
+        )
+
+    # Asociar documentos de Contratación cargados antes de asignar empresa.
+    # No sobrescribir ni eliminar documentos. Si existe una colisión de tipo
+    # único, dejar las relaciones intactas; los tipos 36 y 64 son múltiples.
+    db.execute(text("""
+        UPDATE public."RelacionTipoDocumentacion" r
+        SET "IdVinculacionLaboral" = :ciclo
+        FROM public."Documentos" d
+        WHERE r."IdDocumento" = d."IdDocumento"
+          AND r."IdRegistroPersonal" = :id
+          AND r."IdVinculacionLaboral" IS NULL
+          AND d."IdTipoDocumentacion" IN (20, 26, 27, 31, 36, 37, 57, 62, 64, 65, 74)
+          AND (
+              d."IdTipoDocumentacion" IN (36, 64)
+              OR (
+                  NOT EXISTS (
+                      SELECT 1 FROM public."RelacionTipoDocumentacion" r2
+                      JOIN public."Documentos" d2 ON d2."IdDocumento" = r2."IdDocumento"
+                      WHERE r2."IdRegistroPersonal" = :id
+                        AND r2."IdVinculacionLaboral" = :ciclo
+                        AND d2."IdTipoDocumentacion" = d."IdTipoDocumentacion"
+                  )
+                  AND 1 = (
+                      SELECT COUNT(*) FROM public."RelacionTipoDocumentacion" r3
+                      JOIN public."Documentos" d3 ON d3."IdDocumento" = r3."IdDocumento"
+                      WHERE r3."IdRegistroPersonal" = :id
+                        AND r3."IdVinculacionLaboral" IS NULL
+                        AND d3."IdTipoDocumentacion" = d."IdTipoDocumentacion"
+                  )
+              )
+          )
+    """), params)
+
+
 @router.put("/contratado")
 def marcar_contratado(
     payload: ContratadoUpdate,
@@ -237,6 +345,23 @@ def marcar_contratado(
 
         logger.info(f"Estado anterior: {estado_anterior}")
         logger.info(f"Estado nuevo: {ESTADO_CONTRATADO}")
+
+        # Solo una transición real desde 24 puede formalizar un nuevo ingreso.
+        # Si ya estaba en 25, se conserva la compatibilidad del flujo existente.
+        if estado_anterior not in (24, ESTADO_CONTRATADO):
+            raise HTTPException(409, "El candidato debe estar en Avanza a Contratación antes de marcarlo como Contratado.")
+
+        # Conserva el respaldo de empresa inequívoca de RQ. La asignación no
+        # se inventa para candidatos sin RQ; todas las escrituras son transaccionales.
+        vinculacion_respaldo = _asegurar_vinculacion_antes_de_contratar(
+            db, payload.IdRegistroPersonal, estado_anterior
+        )
+        if vinculacion_respaldo:
+            logger.info(f"Respaldo vinculación desde RQ: {vinculacion_respaldo}")
+
+        if estado_anterior == 24:
+            ciclo_validado = _validar_empresa_para_contratar(db, payload.IdRegistroPersonal)
+            _asociar_datos_primer_ciclo_tardio(db, payload.IdRegistroPersonal, ciclo_validado)
 
         # Los documentos de Contratación son opcionales.
         # Se conservan las validaciones restantes y la trazabilidad del botón C.
@@ -318,15 +443,6 @@ def marcar_contratado(
                 "No se registra historial porque el aspirante ya estaba en estado 25."
             )
 
-        # Respaldo para flujos que llegaron a 24/25 sin vinculación inicial.
-        # Si existe una RQ inequívoca, crea el ciclo antes de activarlo.
-        # Los históricos y reintegros se conservan sin alteraciones.
-        vinculacion_respaldo = _asegurar_vinculacion_antes_de_contratar(
-            db, payload.IdRegistroPersonal, estado_anterior
-        )
-        if vinculacion_respaldo:
-            logger.info(f"Respaldo vinculación desde RQ: {vinculacion_respaldo}")
-
         # ------------------------------------------------------------
         # 3.1. Consolidar el ciclo laboral actual cuando la contratación
         #      llega al estado CONTRATADO.
@@ -353,6 +469,11 @@ def marcar_contratado(
                     WHERE vl."IdRegistroPersonal" = :id_registro
                       AND vl."TipoVinculacion" IN ('NUEVO', 'REINTEGRO')
                       AND vl."EstadoVinculacion" = 'EN_PROCESO'
+                      AND EXISTS (
+                          SELECT 1 FROM public."EmpresaContratante" e
+                          WHERE e."IdEmpresaContratante" = vl."IdEmpresaContratante"
+                            AND e."Activo" = TRUE
+                      )
                     ORDER BY
                         vl."NumeroCiclo" DESC,
                         vl."IdVinculacionLaboral" DESC
@@ -427,6 +548,12 @@ def marcar_contratado(
                 "id_registro": payload.IdRegistroPersonal,
             },
         ).mappings().first()
+
+        if estado_anterior == 24 and (
+            not ciclo_activado
+            or ciclo_activado["IdVinculacionLaboral"] != ciclo_validado["IdVinculacionLaboral"]
+        ):
+            raise HTTPException(409, "No fue posible activar el ciclo validado. El estado de contratación no cambió.")
 
         if ciclo_activado:
             logger.info(

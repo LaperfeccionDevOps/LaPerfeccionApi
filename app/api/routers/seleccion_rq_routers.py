@@ -798,8 +798,28 @@ def _actualizar_logos_documentos_primer_ciclo(db: Session, id_registro: int,
           AND NOT EXISTS (SELECT 1 FROM public."VinculacionLaboral" x
               WHERE x."IdRegistroPersonal" = :persona
                 AND x."IdVinculacionLaboral" <> :ciclo)
-          AND NOT EXISTS (SELECT 1 FROM public."ContratacionBasica"
-              WHERE "IdRegistroPersonal" = :persona)
+          AND (
+              NOT EXISTS (SELECT 1 FROM public."ContratacionBasica"
+                  WHERE "IdRegistroPersonal" = :persona)
+              OR (
+                  EXISTS (SELECT 1 FROM public."RegistroPersonal"
+                      WHERE "IdRegistroPersonal" = :persona AND "IdEstadoProceso" = 24)
+                  AND (
+                      EXISTS (SELECT 1 FROM public."DatosSeleccion"
+                          WHERE "IdRegistroPersonal" = :persona AND "IdVinculacionLaboral" IS NULL)
+                      OR EXISTS (
+                          SELECT 1 FROM public."RelacionTipoDocumentacion" r
+                          JOIN public."Documentos" d ON d."IdDocumento" = r."IdDocumento"
+                          WHERE r."IdRegistroPersonal" = :persona
+                            AND r."IdVinculacionLaboral" IS NULL
+                            AND d."IdTipoDocumentacion" IN (67, 68, 73)
+                      )
+                  )
+              )
+          )
+          AND NOT EXISTS (SELECT 1 FROM public."HistorialEstadoContratacion"
+              WHERE "IdRegistroPersonal" = :persona
+                AND ("EstadoNuevo" = 25 OR "EstadoAnterior" = 25))
           AND NOT EXISTS (SELECT 1 FROM public."RetiroLaboral"
               WHERE "IdRegistroPersonal" = :persona)
           AND NOT EXISTS (SELECT 1 FROM public."RegistroPersonal"

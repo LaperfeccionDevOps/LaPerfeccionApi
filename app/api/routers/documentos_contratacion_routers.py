@@ -110,6 +110,13 @@ async def subir_documento_contratacion(
     try:
         id_registro_personal = payload.idRegistroPersonal
 
+        # Serializar la carga con la confirmación C del mismo candidato.
+        # Se conserva el comportamiento anterior para procesos históricos.
+        estado_persona = db.execute(text("""
+            SELECT "IdEstadoProceso" FROM public."RegistroPersonal"
+            WHERE "IdRegistroPersonal" = :id FOR UPDATE
+        """), {"id": id_registro_personal}).scalar()
+
         id_vinculacion_laboral = getattr(
             payload,
             "idVinculacionLaboral",
@@ -121,6 +128,28 @@ async def subir_documento_contratacion(
                 db,
                 id_registro_personal,
             )
+
+        # Si se asignó la empresa después de cargar documentos, el primer
+        # ciclo NUEVO puede adoptar el documento sin ciclo, en vez de duplicarlo.
+        # Nunca se aplica a reintegros, retirados ni a ciclos históricos.
+        adoptar_neutral = False
+        if estado_persona == 24 and id_vinculacion_laboral is not None:
+            adoptar_neutral = bool(db.execute(text("""
+                SELECT 1 FROM public."VinculacionLaboral" v
+                WHERE v."IdRegistroPersonal" = :id
+                  AND v."IdVinculacionLaboral" = :ciclo
+                  AND v."NumeroCiclo" = 1 AND v."TipoVinculacion" = 'NUEVO'
+                  AND v."EstadoVinculacion" = 'EN_PROCESO'
+                  AND NOT EXISTS (SELECT 1 FROM public."VinculacionLaboral" x
+                      WHERE x."IdRegistroPersonal" = :id AND x."IdVinculacionLaboral" <> :ciclo)
+                  AND NOT EXISTS (SELECT 1 FROM public."RetiroLaboral"
+                      WHERE "IdRegistroPersonal" = :id)
+                  AND NOT EXISTS (SELECT 1 FROM public."RegistroPersonal"
+                      WHERE "IdRegistroPersonal" = :id AND "FechaIngresoHistorica" IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM public."HistorialEstadoContratacion"
+                      WHERE "IdRegistroPersonal" = :id
+                        AND ("EstadoNuevo" = 25 OR "EstadoAnterior" = 25))
+            """), {"id": id_registro_personal, "ciclo": id_vinculacion_laboral}).first())
 
         resultado = []
 
@@ -159,6 +188,7 @@ async def subir_documento_contratacion(
                     doc_data["DocumentoCargado"] = None
 
             existe_relacion = None
+            relacion_adoptada = False
 
             if not permite_multiples:
                 query = (
@@ -187,15 +217,25 @@ async def subir_documento_contratacion(
                 )
 
                 if id_vinculacion_laboral is not None:
-                    query = query.filter(
-                        (
-                            RelacionTipoDocumentacionORM
-                            .IdVinculacionLaboral
-                            == id_vinculacion_laboral
-                        )
-                    )
-
-                existe_relacion = query.first()
+                    existe_relacion = query.filter(
+                        RelacionTipoDocumentacionORM.IdVinculacionLaboral == id_vinculacion_laboral
+                    ).first()
+                    if existe_relacion is None and adoptar_neutral:
+                        neutras = query.filter(
+                            RelacionTipoDocumentacionORM.IdVinculacionLaboral.is_(None)
+                        ).limit(2).all()
+                        if len(neutras) == 1:
+                            existe_relacion = neutras[0]
+                            existe_relacion.IdVinculacionLaboral = id_vinculacion_laboral
+                            relacion_adoptada = True
+                elif estado_persona == 24:
+                    # En preparación sin ciclo, solo reemplazar documentos
+                    # del mismo contexto sin vinculación, nunca históricos.
+                    existe_relacion = query.filter(
+                        RelacionTipoDocumentacionORM.IdVinculacionLaboral.is_(None)
+                    ).first()
+                else:
+                    existe_relacion = query.first()
 
             if existe_relacion:
                 documento_existente = (
@@ -210,6 +250,12 @@ async def subir_documento_contratacion(
                 )
 
                 if documento_existente:
+                    # El modal puede enviar una entrada vacía para el contrato.
+                    # Al adoptar un documento previo, no borrar su archivo por
+                    # una entrada vacía ni por una decodificación fallida.
+                    if relacion_adoptada and not doc_data.get("DocumentoCargado") and documento_existente.DocumentoCargado:
+                        resultado.append(documento_existente)
+                        continue
                     documento_existente.DocumentoCargado = (
                         doc_data["DocumentoCargado"]
                     )
