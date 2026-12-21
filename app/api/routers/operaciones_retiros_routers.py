@@ -2394,6 +2394,10 @@ def obtener_proceso_abierto_para_continuar(
             SELECT
                 rl."IdRetiroLaboral",
                 rl."IdRegistroPersonal",
+                vl."IdVinculacionLaboral",
+                vl."IdEmpresaContratante",
+                ec."Codigo" AS "CodigoEmpresaContratante",
+                ec."Nombre" AS "NombreEmpresaContratante",
                 rl."IdCliente",
                 rl."IdMotivoRetiro",
                 rl."FechaProceso",
@@ -2457,6 +2461,15 @@ def obtener_proceso_abierto_para_continuar(
 
             INNER JOIN public."RegistroPersonal" rp
                 ON rp."IdRegistroPersonal" = rl."IdRegistroPersonal"
+
+            -- La empresa corresponde al ciclo de este retiro, no al último
+            -- ciclo del trabajador. Si no hay vínculo válido, se conserva NULL.
+            LEFT JOIN public."VinculacionLaboral" vl
+                ON vl."IdVinculacionLaboral" = rl."IdVinculacionLaboral"
+               AND vl."IdRegistroPersonal" = rl."IdRegistroPersonal"
+
+            LEFT JOIN public."EmpresaContratante" ec
+                ON ec."IdEmpresaContratante" = vl."IdEmpresaContratante"
 
             LEFT JOIN public."Cliente" c
                 ON c."IdCliente" = rl."IdCliente"
@@ -2617,6 +2630,18 @@ def obtener_proceso_abierto_para_continuar(
         },
         "Trabajador": {
             "IdRegistroPersonal": int(proceso["IdRegistroPersonal"]),
+            "IdVinculacionLaboral": (
+                int(proceso["IdVinculacionLaboral"])
+                if proceso["IdVinculacionLaboral"] is not None
+                else None
+            ),
+            "IdEmpresaContratante": (
+                int(proceso["IdEmpresaContratante"])
+                if proceso["IdEmpresaContratante"] is not None
+                else None
+            ),
+            "CodigoEmpresaContratante": proceso["CodigoEmpresaContratante"],
+            "NombreEmpresaContratante": proceso["NombreEmpresaContratante"],
             "NumeroIdentificacion": proceso["NumeroIdentificacion"],
             "NombreCompleto": proceso["NombreCompleto"],
             "IdEstadoProceso": (
