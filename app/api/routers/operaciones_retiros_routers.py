@@ -572,7 +572,7 @@ def _obtener_rq_perfil_existente(db: Session, id_retiro_laboral: int):
     """Última RQ activa del retiro: el mismo registro que se usa al guardar."""
     return db.execute(
         text("""
-            SELECT "IdRQOperaciones", "EnviadoRRLL", "IdCargo",
+            SELECT "IdRQOperaciones", "EnviadoRRLL", "EnviadoSeleccion", "IdCargo",
                    "IdPerfilRQ", "RequiereReemplazo"
             FROM public."RQOperaciones"
             WHERE "IdRetiroLaboral" = :id_retiro_laboral
@@ -610,6 +610,95 @@ def _obtener_cargo_retiro_para_perfiles(db: Session, id_retiro_laboral: int):
     if row is None:
         raise HTTPException(status_code=404, detail="No se encontró el retiro activo.")
     return row
+
+
+def _obtener_precarga_rq_retiro(
+    db: Session, id_retiro_laboral: int, id_cargo: int | None,
+) -> dict:
+    """Sugiere datos del trabajador y de su RQ de ingreso, nunca su domicilio.
+
+    Las asignaciones de perfil son personales; la relación CargoPerfilRQ
+    solamente valida compatibilidad. RQCandidato no tiene FK a la vinculación:
+    se exige una coincidencia única dentro del ciclo laboral del retiro.
+    """
+    ciclo = db.execute(text("""
+        SELECT vl."IdVinculacionLaboral", vl."IdRegistroPersonal",
+               vl."IdCargo", vl."IdCliente", vl."IdEmpresaContratante",
+               vl."FechaInicioProceso", vl."FechaIngreso",
+               rl."IdCliente" AS "IdClienteRetiro"
+        FROM public."RetiroLaboral" rl
+        JOIN public."VinculacionLaboral" vl
+          ON vl."IdVinculacionLaboral" = rl."IdVinculacionLaboral"
+         AND vl."IdRegistroPersonal" = rl."IdRegistroPersonal"
+        WHERE rl."IdRetiroLaboral" = :id_retiro
+          AND COALESCE(rl."Activo", true) = true
+          AND UPPER(TRIM(vl."EstadoVinculacion")) = 'ACTIVO'
+          AND vl."FechaIngreso" IS NOT NULL
+    """), {"id_retiro": id_retiro_laboral}).mappings().first()
+
+    precarga = {"IdPerfilRQ": None, "CiudadTrabajo": None}
+    if ciclo is None or id_cargo is None:
+        return precarga
+
+    perfiles = db.execute(text("""
+        SELECT DISTINCT a."IdPerfilRQ",
+               EXISTS (
+                   SELECT 1 FROM public."CargoPerfilRQ" cp
+                   JOIN public."PerfilRQ" p ON p."IdPerfilRQ" = cp."IdPerfilRQ"
+                   JOIN public."Cargo" c ON c."IdCargo" = cp."IdCargo"
+                   WHERE cp."IdPerfilRQ" = a."IdPerfilRQ"
+                     AND cp."IdCargo" = :id_cargo
+                     AND p."Activo" = true AND cp."Activo" = true AND c."Activo" = true
+               ) AS "Compatible"
+        FROM public."AsignacionPerfilZonaSeleccion" a
+        WHERE a."IdRegistroPersonal" = :id_persona
+          AND a."IdPerfilRQ" IS NOT NULL
+        LIMIT 2
+    """), {"id_cargo": id_cargo, "id_persona": ciclo["IdRegistroPersonal"]}).mappings().all()
+    if len(perfiles) == 1 and perfiles[0]["Compatible"]:
+        precarga["IdPerfilRQ"] = int(perfiles[0]["IdPerfilRQ"])
+
+    # Si el cargo/cliente de la vacante difiere del ciclo, no heredamos una
+    # ciudad posiblemente anterior a un traslado. Operaciones debe confirmarla.
+    if (
+        ciclo["IdCargo"] != id_cargo
+        or ciclo["IdCliente"] is None
+        or ciclo["IdCliente"] != ciclo["IdClienteRetiro"]
+        or ciclo["FechaInicioProceso"] is None
+    ):
+        return precarga
+
+    origenes = db.execute(text("""
+        SELECT DISTINCT rq."IdRQOperaciones", rq."ConsecutivoRQ",
+               CASE WHEN crq."Activo" = true AND COALESCE(ci."Estado", true)
+                    AND NULLIF(TRIM(ci."Nombre"), '') IS NOT NULL
+                    THEN ci."IdCiudad" ELSE NULL END AS "IdCiudad",
+               COALESCE(NULLIF(TRIM(ci."Nombre"), ''), NULLIF(TRIM(rq."Ciudad"), ''))
+                   AS "NombreCiudad"
+        FROM public."RQCandidato" rc
+        JOIN public."RQOperaciones" rq ON rq."IdRQOperaciones" = rc."IdRQOperaciones"
+        LEFT JOIN public."Ciudad" ci ON ci."IdCiudad" = rq."IdCiudad"
+        LEFT JOIN public."CiudadRQPersonalNuevo" crq ON crq."IdCiudad" = ci."IdCiudad"
+        WHERE rc."IdRegistroPersonal" = :id_persona
+          AND rc."Activo" = true AND rq."Activo" = true
+          AND rq."EnviadoSeleccion" = true
+          AND rq."TipoRQ" IN ('PERSONAL_NUEVO', 'REEMPLAZO')
+          AND UPPER(TRIM(rq."EstadoRQ")) NOT IN ('CANCELADO', 'CANCELADA', 'ANULADO', 'ANULADA')
+          AND rq."IdCargo" = :id_cargo AND rq."IdCliente" = :id_cliente
+          AND rq."IdEmpresaContratante" IS NOT DISTINCT FROM :id_empresa
+          AND rc."FechaVinculacion" >= :inicio_ciclo
+          AND (rc."FechaVinculacion" AT TIME ZONE 'America/Bogota')::date <= :fecha_ingreso
+        LIMIT 2
+    """), {
+        "id_persona": ciclo["IdRegistroPersonal"], "id_cargo": id_cargo,
+        "id_cliente": ciclo["IdCliente"], "id_empresa": ciclo["IdEmpresaContratante"],
+        "inicio_ciclo": ciclo["FechaInicioProceso"], "fecha_ingreso": ciclo["FechaIngreso"],
+    }).mappings().all()
+    if len(origenes) == 1 and origenes[0]["NombreCiudad"]:
+        origen = dict(origenes[0])
+        origen["NombreCiudad"] = origen["NombreCiudad"].strip().upper()
+        precarga["CiudadTrabajo"] = origen
+    return precarga
 
 
 def _obtener_contexto_retiro_rq(
@@ -721,25 +810,29 @@ def _empresa_contratante_activa_para_reemplazo(db: Session, id_registro_personal
     return dict(filas[0])
 
 
-def _contrato_original_para_reemplazo(db: Session, id_registro_personal: int) -> int | None:
-    """Consulta el contrato del ciclo activo; evita mezclar contrataciones anteriores."""
+def _contrato_original_para_reemplazo(db: Session, id_retiro_laboral: int) -> dict:
+    """Hereda tipo y duración del ciclo exacto asociado al retiro, no de otro ciclo."""
     vl = db.execute(text("""
-        SELECT vl."FechaIngreso", vl."IdTipoContrato",
+        SELECT vl."IdRegistroPersonal", vl."FechaIngreso", vl."IdTipoContrato", vl."DuracionContratoMeses",
                (vl."NumeroCiclo" = 1
                 AND UPPER(TRIM(vl."TipoVinculacion")) = 'NUEVO'
                 AND rp."FechaIngresoHistorica" = vl."FechaIngreso"
                 AND (COALESCE(rp."UsuarioActualizacion", '') ILIKE '%migracion%'
                      OR COALESCE(vl."UsuarioActualizacion", '') ILIKE '%migracion%'
                      OR vl."UsuarioActualizacion" = 'REGULARIZACION_MULTIEMPRESA_QA_20261209')) AS "EsMigrado"
-        FROM public."VinculacionLaboral" vl
+        FROM public."RetiroLaboral" rl
+        JOIN public."VinculacionLaboral" vl
+          ON vl."IdVinculacionLaboral" = rl."IdVinculacionLaboral"
+         AND vl."IdRegistroPersonal" = rl."IdRegistroPersonal"
         JOIN public."RegistroPersonal" rp ON rp."IdRegistroPersonal" = vl."IdRegistroPersonal"
-        WHERE vl."IdRegistroPersonal" = :id
+        WHERE rl."IdRetiroLaboral" = :id
+          AND COALESCE(rl."Activo", true) = true
           AND UPPER(TRIM(COALESCE(vl."EstadoVinculacion", ''))) = 'ACTIVO'
           AND vl."FechaIngreso" IS NOT NULL
-        ORDER BY vl."IdVinculacionLaboral" DESC LIMIT 2
-    """), {"id": id_registro_personal}).mappings().all()
+        LIMIT 2
+    """), {"id": id_retiro_laboral}).mappings().all()
     if len(vl) != 1:
-        raise HTTPException(status_code=409, detail="No existe una única vinculación activa para heredar el contrato.")
+        raise HTTPException(status_code=409, detail="No existe una vinculación activa asociada al retiro para heredar el contrato.")
     contrato = vl[0]["IdTipoContrato"]
     if contrato is None:
         registros = db.execute(text("""
@@ -747,16 +840,44 @@ def _contrato_original_para_reemplazo(db: Session, id_registro_personal: int) ->
             WHERE "IdRegistroPersonal" = :id AND "FechaIngreso" = :fecha
               AND "IdTipoContrato" IS NOT NULL
             ORDER BY "IdContratacionBasica" DESC LIMIT 2
-        """), {"id": id_registro_personal, "fecha": vl[0]["FechaIngreso"]}).mappings().all()
+        """), {"id": vl[0]["IdRegistroPersonal"], "fecha": vl[0]["FechaIngreso"]}).mappings().all()
         # Un migrado puede carecer de contrato digital. No inventar un tipo
         # contractual ni reutilizar contratos de otros ciclos.
         if not registros and vl[0]["EsMigrado"]:
-            return None
+            return {"IdTipoContrato": None, "TipoContrato": None, "DuracionContratoMeses": None}
         if len(registros) != 1:
             raise HTTPException(status_code=409, detail="No se encontró un contrato único del mismo ciclo laboral en ContratacionBasica.")
         contrato = registros[0]["IdTipoContrato"]
-    _validar_tipo_contrato_rq_personal_nuevo(db, int(contrato))
-    return int(contrato)
+    tipo = _validar_tipo_contrato_rq_personal_nuevo(db, int(contrato))
+    duracion = vl[0]["DuracionContratoMeses"] if int(contrato) == 2 else None
+    # El CHECK de REEMPLAZO admite el valor histórico de dos meses.
+    # No aplicar aquí las restricciones exclusivas de PERSONAL_NUEVO.
+    if duracion is not None and duracion not in (2, 4, 6, 12):
+        raise HTTPException(409, "La duración del contrato del titular no es compatible con el catálogo de RQ. Revisa su vinculación.")
+    return {
+        "IdTipoContrato": int(contrato),
+        "TipoContrato": tipo["Descripcion"],
+        "DuracionContratoMeses": int(duracion) if duracion is not None else None,
+    }
+
+
+def _completar_duracion_reemplazo_no_publicado(db: Session, rq, id_retiro_laboral: int) -> None:
+    """Completa únicamente la duración faltante de RQ antiguas todavía sin publicar."""
+    if rq["EnviadoSeleccion"] or rq["EnviadoRRLL"] or rq["TipoRQ"] != "REEMPLAZO" or not rq["RequiereReemplazo"]:
+        return
+    if rq["IdTipoContrato"] != 2 or rq["DuracionContratoMeses"] is not None:
+        return
+    contrato = _contrato_original_para_reemplazo(db, id_retiro_laboral)
+    if contrato["IdTipoContrato"] != rq["IdTipoContrato"]:
+        raise HTTPException(409, "El tipo de contrato de la RQ no coincide con el ciclo laboral del titular. Requiere revisión.")
+    if contrato["DuracionContratoMeses"] is not None:
+        db.execute(text("""
+            UPDATE public."RQOperaciones"
+            SET "DuracionContratoMeses" = :duracion
+            WHERE "IdRQOperaciones" = :id AND "IdTipoContrato" = 2
+              AND "DuracionContratoMeses" IS NULL AND "Activo" = true
+              AND NOT "EnviadoSeleccion" AND NOT "EnviadoRRLL";
+        """), {"id": rq["IdRQOperaciones"], "duracion": contrato["DuracionContratoMeses"]})
 
 
 def _validar_datos_rq(
@@ -819,21 +940,20 @@ def _validar_datos_rq(
                 detail="El perfil es obligatorio cuando requiere reemplazo.",
             )
 
-        # Ciudad se consulta automáticamente desde DatosAdicionales.
-        # No exigir digitación si el trabajador no tiene ciudad registrada.
-        # Se conserva None en lugar de inventar una ciudad.
-        ciudad_normalizada = _normalizar_texto_opcional(ciudad_normalizada)
+        ciudad_normalizada = _normalizar_texto_requerido(
+            ciudad_normalizada, "Ciudad de trabajo"
+        ).upper()
 
-        turno_normalizado = _normalizar_opcion(
-            turno_normalizado,
-            "Turno",
-            TURNOS_RQ,
-        )
+        # Campo oculto en la nueva interfaz. No inventar turno cuando no se envía.
+        if turno_normalizado is not None:
+            turno_normalizado = _normalizar_opcion(
+                turno_normalizado, "Turno", TURNOS_RQ
+            )
 
         observacion_cliente_normalizada = _normalizar_texto_requerido(
             observacion_cliente_normalizada,
             "ObservacionCliente",
-        )
+        ).upper()
     else:
         id_perfil_rq = None
         ciudad_normalizada = None
@@ -1070,10 +1190,13 @@ def _serializar_rq(row) -> dict:
         "Observacion": row["Observacion"],
         "RequiereReemplazo": bool(row["RequiereReemplazo"]),
         "Ciudad": row["Ciudad"],
+        "IdCiudad": row.get("IdCiudad"),
         "Turno": row["Turno"],
         "MotivoVacante": row["MotivoVacante"],
         "IdMotivoVacanteRQ": row.get("IdMotivoVacanteRQ"),
         "IdTipoContrato": row.get("IdTipoContrato"),
+        "TipoContrato": row.get("TipoContrato"),
+        "DuracionContratoMeses": row.get("DuracionContratoMeses"),
         "CargoAprobadoPlanta": row.get("CargoAprobadoPlanta"),
         "ObservacionCliente": row["ObservacionCliente"],
         "FechaRegistro": row["FechaRegistro"],
@@ -1289,36 +1412,6 @@ def _obtener_cargo_actual(
     return {
         "IdCargo": int(row["IdCargo"]),
         "NombreCargo": str(row["NombreCargo"] or "").strip(),
-    }
-
-
-def _obtener_ciudad_trabajador(
-    db: Session,
-    id_registro_personal: int,
-):
-    """Obtiene la ciudad registrada en DatosAdicionales para el trabajador."""
-    row = db.execute(
-        text("""
-            SELECT
-                da."IdCiudad",
-                c."Nombre" AS "NombreCiudad"
-            FROM public."DatosAdicionales" da
-            INNER JOIN public."Ciudad" c
-                ON c."IdCiudad" = da."IdCiudad"
-            WHERE da."IdRegistroPersonal" = :id_registro_personal
-              AND COALESCE(c."Estado", true) = true
-            ORDER BY da."IdDatosAdicionales" DESC
-            LIMIT 1;
-        """),
-        {"id_registro_personal": id_registro_personal},
-    ).mappings().first()
-
-    if not row:
-        return None
-
-    return {
-        "IdCiudad": int(row["IdCiudad"]),
-        "NombreCiudad": str(row["NombreCiudad"] or "").strip(),
     }
 
 
@@ -3096,6 +3189,8 @@ async def actualizar_paz_salvo_proceso_pendiente(
                     "IdRQOperaciones",
                     "IdPazYSalvo",
                     "EnviadoRRLL",
+                    "EnviadoSeleccion",
+                    "IdCliente",
                     "EstadoRQ"
                 FROM public."RQOperaciones"
                 WHERE "IdRetiroLaboral" = :id_retiro_laboral
@@ -3125,6 +3220,8 @@ async def actualizar_paz_salvo_proceso_pendiente(
                         "No se permite modificar el Paz y Salvo."
                     ),
                 )
+            if rq_existente["EnviadoSeleccion"] and rq_existente["IdCliente"] != IdCliente:
+                raise HTTPException(409, "La RQ ya fue enviada a Selección con otro cliente. Conserve el cliente registrado para no cambiar una vacante en gestión.")
 
         # ============================================================
         # VALIDAR PDF MANUAL Y NUEVAS EVIDENCIAS ANTES DE ACTUALIZAR
@@ -3297,11 +3394,12 @@ async def actualizar_paz_salvo_proceso_pendiente(
                 ),
             )
 
-        # El RQ existente cambia únicamente de estado según el Paz y Salvo.
+        # El cierre de Operaciones no debe sobrescribir el avance de Selección.
+        # Las RQ aún no publicadas conservan el flujo histórico de estados.
         estado_rq = (
-            "LISTO_PARA_ENVIO"
-            if estado_paz_y_salvo == "CERRADO"
-            else "PENDIENTE_OPERACIONES"
+            rq_existente["EstadoRQ"]
+            if rq_existente and rq_existente["EnviadoSeleccion"]
+            else ("LISTO_PARA_ENVIO" if estado_paz_y_salvo == "CERRADO" else "PENDIENTE_OPERACIONES")
         )
 
         id_rq_operaciones = None
@@ -3313,7 +3411,7 @@ async def actualizar_paz_salvo_proceso_pendiente(
                 text("""
                     UPDATE public."RQOperaciones"
                     SET
-                        "EstadoRQ" = :estado_rq,
+                        "EstadoRQ" = CASE WHEN "EnviadoSeleccion" THEN "EstadoRQ" ELSE :estado_rq END,
                         "UsuarioActualizacion" = :usuario,
                         "FechaActualizacion" = CURRENT_TIMESTAMP
                     WHERE "IdRQOperaciones" = :id_rq_operaciones
@@ -4195,19 +4293,21 @@ def obtener_ciudad_rq_trabajador(
     db: Session = Depends(get_db),
     current=Depends(require_operaciones_retiros),
 ):
-    ciudad = _obtener_ciudad_trabajador(
-        db=db,
-        id_registro_personal=id_registro_personal,
-    )
+    retiros = db.execute(text("""
+        SELECT rl."IdRetiroLaboral"
+        FROM public."RetiroLaboral" rl
+        WHERE rl."IdRegistroPersonal" = :id_persona AND rl."Activo" = true
+          AND rl."EstadoCasoRRLL" = 'PENDIENTE_OPERACIONES'
+        LIMIT 2
+    """), {"id_persona": id_registro_personal}).scalars().all()
+    ciudad = None
+    if len(retiros) == 1:
+        id_retiro = int(retiros[0])
+        cargo = _obtener_cargo_retiro_para_perfiles(db, id_retiro)
+        ciudad = _obtener_precarga_rq_retiro(db, id_retiro, cargo["IdCargo"])["CiudadTrabajo"]
 
     if ciudad is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=(
-                "El trabajador no tiene una ciudad registrada en "
-                "DatosAdicionales."
-            ),
-        )
+        raise HTTPException(404, "No se encontró una ciudad de trabajo inequívoca en la RQ de ingreso.")
 
     return {"success": True, "data": ciudad}
 
@@ -4237,11 +4337,19 @@ def listar_perfiles_rq(
         if vinculacion_activa or historico:
             permitidos.append({**perfil, "PerfilHistorico": historico})
 
+    precarga = _obtener_precarga_rq_retiro(db, id_retiro_laboral, id_cargo)
+    # La consulta de catálogos no debe bloquear los retiros sin reemplazo.
+    try:
+        precarga["ContratoTitular"] = _contrato_original_para_reemplazo(db, id_retiro_laboral)
+    except HTTPException as exc:
+        precarga["ContratoTitular"] = None
+        precarga["ErrorContratoTitular"] = str(exc.detail)
     return {
         "success": True,
         "data": permitidos,
         "IdCargo": id_cargo,
         "NombreCargo": cargo["NombreCargo"],
+        "Precarga": precarga,
     }
 
 
@@ -4255,6 +4363,7 @@ def obtener_rq_por_retiro(
         text("""
             SELECT
                 rq.*,
+                tc."Descripcion" AS "TipoContrato",
                 rp."NumeroIdentificacion",
                 TRIM(
                     COALESCE(rp."Nombres", '') || ' ' ||
@@ -4280,6 +4389,7 @@ def obtener_rq_por_retiro(
                 ON u."IdUsuario" = rq."IdUsuarioLider"
             LEFT JOIN public."EmpresaContratante" ec
                 ON ec."IdEmpresaContratante" = rq."IdEmpresaContratante"
+            LEFT JOIN public."TipoContrato" tc ON tc."IdTipoContrato" = rq."IdTipoContrato"
             LEFT JOIN public."PerfilRQ" prq
                 ON prq."IdPerfilRQ" = rq."IdPerfilRQ"
             LEFT JOIN LATERAL (
@@ -4351,6 +4461,105 @@ def obtener_rq_por_retiro(
     }
 
 
+def _publicar_rq_reemplazo_guardada(
+    db: Session, id_rq_operaciones: int, usuario: str,
+) -> dict:
+    """Publica la misma RQ sin modificar el retiro ni su paz y salvo.
+    El llamador mantiene bloqueado RetiroLaboral; no hay commit aquí.
+    """
+    rq = db.execute(text("""
+        SELECT rq.*, rl."EstadoCasoRRLL", rl."IdCliente" AS "ClienteRetiro",
+               rl."IdRegistroPersonal" AS "TrabajadorRetiro", rl."Activo" AS "RetiroActivo",
+               ps."IdRetiroLaboral" AS "RetiroPazSalvo"
+        FROM public."RQOperaciones" rq
+        JOIN public."RetiroLaboral" rl ON rl."IdRetiroLaboral" = rq."IdRetiroLaboral"
+        JOIN public."PazYSalvoOperaciones" ps ON ps."IdPazYSalvo" = rq."IdPazYSalvo"
+        WHERE rq."IdRQOperaciones" = :id
+        FOR UPDATE OF rq
+    """), {"id": id_rq_operaciones}).mappings().first()
+    if not rq or not rq["Activo"] or not rq["RetiroActivo"] or (
+        rq["IdRetiroLaboral"] != rq["RetiroPazSalvo"]
+        or rq["IdRegistroPersonal"] != rq["TrabajadorRetiro"]
+        or rq["IdCliente"] != rq["ClienteRetiro"]
+        or rq["TipoRQ"] != "REEMPLAZO" or not rq["RequiereReemplazo"]
+        or rq["EstadoCasoRRLL"] != "PENDIENTE_OPERACIONES" or rq["EnviadoRRLL"]
+        or rq["EstadoRQ"] == "CANCELADO"
+    ):
+        raise HTTPException(409, "La RQ no es un reemplazo activo y coherente, pendiente en Operaciones.")
+
+    def resultado(fila):
+        return {
+            "IdRQOperaciones": id_rq_operaciones,
+            **_consultar_radicado_rq(db, id_rq_operaciones),
+            "EstadoRQ": fila["EstadoRQ"],
+            "EnviadoSeleccion": bool(fila["EnviadoSeleccion"]),
+            "FechaEnvioSeleccion": fila["FechaEnvioSeleccion"],
+            "IdTipificacionRQSeleccion": fila["IdTipificacionRQSeleccion"],
+            "IdTipoContrato": fila["IdTipoContrato"],
+            "DuracionContratoMeses": fila["DuracionContratoMeses"],
+            "EnviadoRRLL": False,
+        }
+
+    # Reintento seguro: no cambia fecha, consecutivo, tipificación ni candidatos.
+    if rq["EnviadoSeleccion"]:
+        if not rq["FechaEnvioSeleccion"]:
+            raise HTTPException(409, "La RQ tiene datos de envío inconsistentes.")
+        return resultado(rq)
+    if rq["FechaEnvioSeleccion"] or rq["EstadoRQ"] not in {"PENDIENTE_OPERACIONES", "LISTO_PARA_ENVIO"}:
+        raise HTTPException(409, "El estado de la RQ no permite su envío inicial.")
+    if (rq["IdCargo"] is None or rq["IdPerfilRQ"] is None
+        or rq["IdEmpresaContratante"] is None or rq["IdMotivoVacanteRQ"] is None
+        or not _normalizar_texto_opcional(rq["Ciudad"])
+        or not _normalizar_texto_opcional(rq["ObservacionCliente"])):
+        raise HTTPException(409, "La RQ guardada no tiene los datos completos de la vacante. Requiere revisión.")
+    if rq["TipoNotificacion"] in TIPOS_NOTIFICACION_RQ_CON_CARTA and not _existe_carta_retiro_rq(db, id_rq_operaciones):
+        raise HTTPException(409, "La RQ requiere la carta de retiro antes de enviarse a Selección.")
+    if db.execute(text('SELECT 1 FROM public."RQCandidato" WHERE "IdRQOperaciones" = :id LIMIT 1'), {"id": id_rq_operaciones}).first():
+        raise HTTPException(409, "La RQ sin envío registra historial de candidatos; requiere revisión.")
+
+    _completar_duracion_reemplazo_no_publicado(db, rq, rq["IdRetiroLaboral"])
+    tipificacion = _obtener_tipificacion_cargo_rq(db, rq["IdCargo"])
+    actualizada = db.execute(text("""
+        UPDATE public."RQOperaciones"
+        SET "EstadoRQ" = 'ENVIADO_SELECCION',
+            "EnviadoSeleccion" = true,
+            "FechaEnvioSeleccion" = CURRENT_TIMESTAMP,
+            "IdTipificacionRQSeleccion" = :tipificacion,
+            "UsuarioActualizacion" = :usuario,
+            "FechaActualizacion" = CURRENT_TIMESTAMP
+        WHERE "IdRQOperaciones" = :id AND "Activo" = true
+          AND NOT "EnviadoSeleccion" AND NOT "EnviadoRRLL"
+        RETURNING "EstadoRQ", "EnviadoSeleccion", "FechaEnvioSeleccion", "IdTipificacionRQSeleccion",
+                  "IdTipoContrato", "DuracionContratoMeses"
+    """), {"id": id_rq_operaciones, "tipificacion": tipificacion, "usuario": usuario}).mappings().one()
+    return resultado(actualizada)
+
+
+@router.post("/rq/retiro/{id_retiro_laboral}/enviar-seleccion")
+def enviar_rq_retiro_a_seleccion(
+    id_retiro_laboral: int,
+    db: Session = Depends(get_db),
+    current=Depends(require_operaciones_retiros),
+):
+    """Envío explícito para una RQ histórica guardada antes del nuevo flujo."""
+    identidad = _obtener_usuario_actual_rq(current)
+    usuario = _normalizar_usuario(identidad["Usuario"])
+    try:
+        db.execute(text('SELECT "IdRetiroLaboral" FROM public."RetiroLaboral" WHERE "IdRetiroLaboral" = :id FOR UPDATE'), {"id": id_retiro_laboral})
+        rq = _obtener_rq_perfil_existente(db, id_retiro_laboral)
+        if rq is None:
+            raise HTTPException(404, "No se encontró la RQ guardada para este retiro.")
+        data = _publicar_rq_reemplazo_guardada(db, int(rq["IdRQOperaciones"]), usuario)
+        db.commit()
+        return {"success": True, "message": "RQ enviada a Selección. El retiro permanece en Operaciones.", "data": data}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(500, "No fue posible enviar la RQ guardada a Selección.") from error
+
+
 @router.post("/rq/guardar")
 async def guardar_rq_operaciones(
     IdRetiroLaboral: int = Form(...),
@@ -4361,6 +4570,7 @@ async def guardar_rq_operaciones(
     Observacion: str | None = Form(None),
     RequiereReemplazo: bool = Form(False),
     IdPerfilRQ: int | None = Form(None),
+    IdCiudad: int | None = Form(None),
     Ciudad: str | None = Form(None),
     Turno: str | None = Form(None),
     MotivoVacante: str | None = Form(None),
@@ -4396,16 +4606,19 @@ async def guardar_rq_operaciones(
                 ),
             )
 
-        ciudad_trabajador = _obtener_ciudad_trabajador(
-            db=db,
-            id_registro_personal=int(contexto["IdRegistroPersonal"]),
-        )
-
-        ciudad_rq = (
-            ciudad_trabajador["NombreCiudad"]
-            if ciudad_trabajador is not None
-            else None
-        )
+        # Se persiste la ciudad de trabajo confirmada por Operaciones.
+        # IdCiudad valida el catálogo; Ciudad admite una localidad no catalogada.
+        # Nunca se sustituye por la ciudad de DatosAdicionales.
+        id_ciudad_rq = None
+        ciudad_rq = None
+        if RequiereReemplazo:
+            ciudad_rq = _normalizar_texto_opcional(Ciudad)
+            if IdCiudad is not None:
+                if ciudad_rq:
+                    raise HTTPException(400, "Seleccione una ciudad del catálogo o escriba otra ciudad, no ambas.")
+                ciudad_catalogo = _validar_ciudad_rq_personal_nuevo(db, IdCiudad)
+                id_ciudad_rq = int(ciudad_catalogo["IdCiudad"])
+                ciudad_rq = ciudad_catalogo["NombreCiudad"]
 
         datos = _validar_datos_rq(
             tipo_notificacion=TipoNotificacion,
@@ -4447,7 +4660,12 @@ async def guardar_rq_operaciones(
                 ),
             )
 
+        if rq_existente and rq_existente["EnviadoSeleccion"]:
+            raise HTTPException(409, "La RQ ya fue enviada a Selección. No puede reemplazarse ni modificarse desde Operaciones; continúa el Paz y Salvo.")
+
         observacion = _normalizar_texto_opcional(Observacion)
+        if observacion is not None:
+            observacion = observacion.upper()
 
         empresa_reemplazo = None
         if datos["RequiereReemplazo"]:
@@ -4455,13 +4673,13 @@ async def guardar_rq_operaciones(
                 db, int(contexto["IdRegistroPersonal"])
             )
 
-        id_tipo_contrato_reemplazo = None
+        contrato_reemplazo = {"IdTipoContrato": None, "TipoContrato": None, "DuracionContratoMeses": None}
         motivo_catalogo = None
         if datos["RequiereReemplazo"]:
-            if CargoAprobadoPlanta is None or IdMotivoVacanteRQ is None:
-                raise HTTPException(status_code=400, detail="Cargo aprobado en planta y motivo de vacante son obligatorios para REEMPLAZO.")
+            if IdMotivoVacanteRQ is None:
+                raise HTTPException(status_code=400, detail="El motivo de vacante es obligatorio para REEMPLAZO.")
             motivo_catalogo = _validar_motivo_vacante_rq_personal_nuevo(db, IdMotivoVacanteRQ)
-            id_tipo_contrato_reemplazo = _contrato_original_para_reemplazo(db, int(contexto["IdRegistroPersonal"]))
+            contrato_reemplazo = _contrato_original_para_reemplazo(db, IdRetiroLaboral)
             if contexto["IdCargo"] is None or contexto["IdCliente"] is None:
                 raise HTTPException(status_code=409, detail="Faltan cargo o cliente del trabajador saliente para generar el reemplazo.")
             id_cargo_reemplazo = int(contexto["IdCargo"])
@@ -4474,7 +4692,8 @@ async def guardar_rq_operaciones(
                 )
 
         parametros_rq = {
-            "id_tipo_contrato": id_tipo_contrato_reemplazo,
+            "id_tipo_contrato": contrato_reemplazo["IdTipoContrato"],
+            "duracion_contrato_meses": contrato_reemplazo["DuracionContratoMeses"],
             "id_motivo_vacante_rq": int(IdMotivoVacanteRQ) if motivo_catalogo is not None else None,
             "cargo_aprobado_planta": CargoAprobadoPlanta if datos["RequiereReemplazo"] else None,
             "id_paz_y_salvo": IdPazYSalvo,
@@ -4491,9 +4710,12 @@ async def guardar_rq_operaciones(
             "fecha_ultimo_dia_laborado": datos["FechaUltimoDiaLaborado"],
             "observacion": observacion,
             "requiere_reemplazo": datos["RequiereReemplazo"],
+            "id_ciudad": id_ciudad_rq,
             "ciudad": datos["Ciudad"],
             "turno": datos["Turno"],
-            "motivo_vacante": datos["MotivoVacante"],
+            # El catalogo se persiste por FK; no duplicarlo en el campo legado
+            # MotivoVacante, que tiene un CHECK con opciones antiguas.
+            "motivo_vacante": None if motivo_catalogo is not None else datos["MotivoVacante"],
             "observacion_cliente": datos["ObservacionCliente"],
             "estado_rq": estado_rq,
             "tipo_rq": (
@@ -4532,8 +4754,10 @@ async def guardar_rq_operaciones(
                         "FechaUltimoDiaLaborado" = :fecha_ultimo_dia_laborado,
                         "Observacion" = :observacion,
                         "RequiereReemplazo" = :requiere_reemplazo,
+                        "IdCiudad" = :id_ciudad,
                         "Ciudad" = :ciudad,
-                        "Turno" = :turno,
+                        "Turno" = CASE WHEN :requiere_reemplazo
+                            THEN COALESCE(:turno, "Turno") ELSE NULL END,
                         "MotivoVacante" = COALESCE(
                             :motivo_vacante,
                             "MotivoVacante"
@@ -4544,8 +4768,10 @@ async def guardar_rq_operaciones(
                         "IdCargo" = :id_cargo,
                         "CantidadSolicitada" = :cantidad_solicitada,
                         "IdTipoContrato" = :id_tipo_contrato,
+                        "DuracionContratoMeses" = :duracion_contrato_meses,
                         "IdMotivoVacanteRQ" = :id_motivo_vacante_rq,
-                        "CargoAprobadoPlanta" = :cargo_aprobado_planta,
+                        "CargoAprobadoPlanta" = CASE WHEN :requiere_reemplazo
+                            THEN COALESCE(:cargo_aprobado_planta, "CargoAprobadoPlanta") ELSE NULL END,
                         "UsuarioActualizacion" = :usuario_actualizacion,
                         "FechaActualizacion" = CURRENT_TIMESTAMP
                     WHERE "IdRQOperaciones" = :id_rq_operaciones;
@@ -4572,6 +4798,7 @@ async def guardar_rq_operaciones(
                         "FechaUltimoDiaLaborado",
                         "Observacion",
                         "RequiereReemplazo",
+                        "IdCiudad",
                         "Ciudad",
                         "Turno",
                         "MotivoVacante",
@@ -4582,6 +4809,7 @@ async def guardar_rq_operaciones(
                         "IdCargo",
                         "CantidadSolicitada",
                         "IdTipoContrato",
+                        "DuracionContratoMeses",
                         "IdMotivoVacanteRQ",
                         "CargoAprobadoPlanta",
                         "EnviadoRRLL",
@@ -4602,6 +4830,7 @@ async def guardar_rq_operaciones(
                         :fecha_ultimo_dia_laborado,
                         :observacion,
                         :requiere_reemplazo,
+                        :id_ciudad,
                         :ciudad,
                         :turno,
                         :motivo_vacante,
@@ -4612,6 +4841,7 @@ async def guardar_rq_operaciones(
                         :id_cargo,
                         :cantidad_solicitada,
                         :id_tipo_contrato,
+                        :duracion_contrato_meses,
                         :id_motivo_vacante_rq,
                         :cargo_aprobado_planta,
                         false,
@@ -4676,6 +4906,13 @@ async def guardar_rq_operaciones(
                 usuario=usuario_auditoria,
                 carpeta_rq=carpeta_rq,
             )
+
+        # Publicación atómica después de validar los documentos y antes del commit.
+        # Si la tipificación falla, se revierte la RQ, no se envía una vacante incompleta.
+        envio_seleccion = {}
+        if datos["RequiereReemplazo"]:
+            envio_seleccion = _publicar_rq_reemplazo_guardada(db, int(id_rq_operaciones), usuario_auditoria)
+            estado_rq = envio_seleccion["EstadoRQ"]
 
         radicado = _consultar_radicado_rq(db, id_rq_operaciones)
         db.commit()
@@ -4754,7 +4991,10 @@ async def guardar_rq_operaciones(
                 "Se confirmó que el retiro no requiere reemplazo y fue "
                 "enviado correctamente a Relaciones Laborales."
                 if enviado_rrll_automaticamente
-                else "RQ guardado correctamente en Operaciones."
+                else (
+                    "RQ guardada y enviada a Selección. El retiro permanece en Operaciones."
+                    if datos["RequiereReemplazo"] else "RQ guardado correctamente en Operaciones."
+                )
             ),
             "data": {
                 "IdRQOperaciones": int(id_rq_operaciones),
@@ -4786,12 +5026,19 @@ async def guardar_rq_operaciones(
                     else None
                 ),
                 "TipoNotificacion": datos["TipoNotificacion"],
+                "IdCiudad": id_ciudad_rq,
+                "Ciudad": datos["Ciudad"],
                 "RequiereReemplazo": datos["RequiereReemplazo"],
                 "TipoRQ": parametros_rq["tipo_rq"],
                 "CantidadSolicitada": parametros_rq["cantidad_solicitada"],
                 "EstadoRQ": estado_rq,
                 "EnviadoRRLL": enviado_rrll_automaticamente,
-                "EnviadoSeleccion": False,
+                "EnviadoSeleccion": bool(envio_seleccion.get("EnviadoSeleccion")),
+                "FechaEnvioSeleccion": envio_seleccion.get("FechaEnvioSeleccion"),
+                "IdTipificacionRQSeleccion": envio_seleccion.get("IdTipificacionRQSeleccion"),
+                "IdTipoContrato": contrato_reemplazo["IdTipoContrato"],
+                "TipoContrato": contrato_reemplazo["TipoContrato"],
+                "DuracionContratoMeses": envio_seleccion.get("DuracionContratoMeses", contrato_reemplazo["DuracionContratoMeses"]),
                 "EnvioAutomaticoRRLL": enviado_rrll_automaticamente,
                 "IdRQOperacionesAdjunto": id_adjunto,
             },
@@ -4834,7 +5081,8 @@ def enviar_rq_retiro_a_rrll(
     Reglas:
     - RetiroLaboral debe seguir en PENDIENTE_OPERACIONES.
     - Debe existir un RQ activo y no enviado.
-    - El RQ debe estar LISTO_PARA_ENVIO.
+    - El RQ sin publicar debe estar LISTO_PARA_ENVIO; si ya está en
+      Selección, se conserva su estado de gestión.
     - El Paz y Salvo asociado debe estar CERRADO.
     - Solo en este momento se registra FechaEnvioOperaciones.
     - Solo en este momento RegistroPersonal pasa al estado global 30.
@@ -4859,6 +5107,8 @@ def enviar_rq_retiro_a_rrll(
                     rq."TipoRQ",
                     rq."RequiereReemplazo",
                     rq."IdCargo",
+                    rq."IdTipoContrato",
+                    rq."DuracionContratoMeses",
                     rq."EnviadoSeleccion",
                     psd."EstadoPazYSalvo"
                 FROM public."RetiroLaboral" rl
@@ -4869,6 +5119,7 @@ def enviar_rq_retiro_a_rrll(
                       AND COALESCE(rq2."Activo", true) = true
                     ORDER BY rq2."IdRQOperaciones" DESC
                     LIMIT 1
+                    FOR UPDATE
                 ) rq ON true
                 LEFT JOIN LATERAL (
                     SELECT d."EstadoPazYSalvo"
@@ -4918,7 +5169,11 @@ def enviar_rq_retiro_a_rrll(
             )
 
         estado_rq = str(contexto["EstadoRQ"] or "").strip().upper()
-        if estado_rq != "LISTO_PARA_ENVIO":
+        if not (
+            (not contexto["EnviadoSeleccion"] and estado_rq == "LISTO_PARA_ENVIO")
+            or (contexto["EnviadoSeleccion"] and contexto["RequiereReemplazo"]
+                and estado_rq in {"ENVIADO_SELECCION", "EN_PROCESO", "CUBIERTA"})
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
@@ -4945,16 +5200,20 @@ def enviar_rq_retiro_a_rrll(
             and bool(contexto["RequiereReemplazo"])
             and not bool(contexto["EnviadoSeleccion"])
         )
+        if tipificar:
+            _completar_duracion_reemplazo_no_publicado(db, contexto, id_retiro_laboral)
         id_tipificacion = (
             _obtener_tipificacion_cargo_rq(db, contexto["IdCargo"])
             if tipificar else None
         )
 
-        db.execute(
+        rq_enviada = db.execute(
             text("""
                 UPDATE public."RQOperaciones"
                 SET
-                    "EstadoRQ" = 'ENVIADO_RRLL',
+                    "EstadoRQ" = CASE
+                        WHEN "EnviadoSeleccion" AND "EstadoRQ" IN ('EN_PROCESO', 'CUBIERTA')
+                        THEN "EstadoRQ" ELSE 'ENVIADO_RRLL' END,
                     "IdTipificacionRQSeleccion" = CASE
                         WHEN :tipificar THEN :id_tipificacion
                         ELSE "IdTipificacionRQSeleccion"
@@ -4976,7 +5235,9 @@ def enviar_rq_retiro_a_rrll(
                     "UsuarioActualizacion" = :usuario,
                     "FechaActualizacion" = CURRENT_TIMESTAMP
                 WHERE "IdRQOperaciones" = :id_rq_operaciones
-                  AND COALESCE("Activo", true) = true;
+                  AND COALESCE("Activo", true) = true
+                RETURNING "EstadoRQ", "EnviadoSeleccion", "FechaEnvioSeleccion",
+                          "IdTipoContrato", "DuracionContratoMeses";
             """),
             {
                 "usuario": usuario,
@@ -4984,7 +5245,7 @@ def enviar_rq_retiro_a_rrll(
                 "tipificar": tipificar,
                 "id_tipificacion": id_tipificacion,
             },
-        )
+        ).mappings().one()
 
         db.execute(
             text("""
@@ -5027,8 +5288,8 @@ def enviar_rq_retiro_a_rrll(
         return {
             "success": True,
             "message": (
-                "El RQ y el retiro fueron enviados correctamente "
-                "a Relaciones Laborales."
+                "El retiro fue enviado correctamente a Relaciones Laborales. "
+                "Se conserva la gestión de Selección de la RQ."
             ),
             "data": {
                 "IdRetiroLaboral": int(contexto["IdRetiroLaboral"]),
@@ -5036,8 +5297,12 @@ def enviar_rq_retiro_a_rrll(
                 **radicado,
                 "IdPazYSalvo": int(contexto["IdPazYSalvo"]),
                 "IdRegistroPersonal": int(contexto["IdRegistroPersonal"]),
-                "EstadoRQ": "ENVIADO_RRLL",
+                "EstadoRQ": rq_enviada["EstadoRQ"],
                 "EnviadoRRLL": True,
+                "EnviadoSeleccion": bool(rq_enviada["EnviadoSeleccion"]),
+                "FechaEnvioSeleccion": rq_enviada["FechaEnvioSeleccion"],
+                "IdTipoContrato": rq_enviada["IdTipoContrato"],
+                "DuracionContratoMeses": rq_enviada["DuracionContratoMeses"],
                 "EstadoCasoRRLL": "ABIERTO",
                 "IdEstadoProceso": ID_ESTADO_RETIRO_ABIERTO,
             },
@@ -6220,9 +6485,11 @@ def cancelar_retiro_operaciones(
             rq = rqs[0]
             if (rq["IdRetiroLaboral"] != id_retiro_laboral or rq["IdPazYSalvo"] != params["ps"]
                 or rq["IdRegistroPersonal"] != params["rp"] or not rq["Activo"]
-                or rq["TipoRQ"] != "REEMPLAZO" or rq["EstadoRQ"] not in ({"ENVIADO_RRLL", "ENVIADO_SELECCION", "EN_PROCESO"} if enviado else {"PENDIENTE_OPERACIONES", "LISTO_PARA_ENVIO"})
+                or rq["TipoRQ"] != "REEMPLAZO" or rq["EstadoRQ"] not in (
+                    {"ENVIADO_RRLL", "ENVIADO_SELECCION", "EN_PROCESO"} if enviado else
+                    ({"ENVIADO_SELECCION", "EN_PROCESO"} if rq["EnviadoSeleccion"] else {"PENDIENTE_OPERACIONES", "LISTO_PARA_ENVIO"})
+                )
                 or bool(rq["EnviadoRRLL"]) != enviado or bool(rq["FechaEnvioRRLL"]) != enviado
-                or (not enviado and (rq["EnviadoSeleccion"] or rq["FechaEnvioSeleccion"]))
                 or bool(rq["EnviadoSeleccion"]) != bool(rq["FechaEnvioSeleccion"])):
                 raise HTTPException(409, "RQ asociada no elegible para cancelación.")
             params["rq"] = rq["IdRQOperaciones"]

@@ -1106,7 +1106,9 @@ def _asegurar_vinculacion_inicial_rq(
                 accion = "EMPRESA_ASIGNADA_A_CICLO_ABIERTO"
             else:
                 accion = "CICLO_ABIERTO_EXISTENTE"
-            if tipo_rq == "PERSONAL_NUEVO" and rq["DuracionContratoMeses"] is not None:
+            # Una RQ de reemplazo también puede traer duración del titular.
+            # Solo se aplica al ciclo NUEVO/EN_PROCESO sin fecha de ingreso.
+            if tipo_rq in {"PERSONAL_NUEVO", "REEMPLAZO"} and rq["DuracionContratoMeses"] is not None:
                 db.execute(text("""
                     UPDATE public."VinculacionLaboral"
                     SET "IdTipoContrato" = :tipo, "DuracionContratoMeses" = :meses,
@@ -1269,12 +1271,12 @@ def listar_rq_recibidas_seleccion(
         else:
             estado_esperado = (
                 "ENVIADO_RRLL"
-                if str(row["TipoRQ"] or "").upper() == "REEMPLAZO"
+                if str(row["TipoRQ"] or "").upper() == "REEMPLAZO" and row["EnviadoRRLL"]
                 else "ENVIADO_SELECCION"
             )
 
         if str(row["EstadoRQ"] or "") != estado_esperado:
-            db.execute(
+            cambio = db.execute(
                 text(
                     """
                     UPDATE public."RQOperaciones"
@@ -1282,17 +1284,22 @@ def listar_rq_recibidas_seleccion(
                         "FechaActualizacion" = CURRENT_TIMESTAMP,
                         "UsuarioActualizacion" = :usuario
                     WHERE "IdRQOperaciones" = :id_rq
-                      AND "EstadoRQ" <> 'CANCELADO' AND "Activo" = true;
+                      AND "EstadoRQ" <> 'CANCELADO' AND "Activo" = true
+                      AND "EstadoRQ" = :estado_anterior
+                      AND "EnviadoRRLL" = :enviado_rrll;
                     """
                 ),
                 {
                     "estado": estado_esperado,
+                    "estado_anterior": row["EstadoRQ"],
+                    "enviado_rrll": bool(row["EnviadoRRLL"]),
                     "usuario": usuario,
                     "id_rq": int(row["IdRQOperaciones"]),
                 },
             )
-            cambios_estado = True
-            item["EstadoRQ"] = estado_esperado
+            if cambio.rowcount:
+                cambios_estado = True
+                item["EstadoRQ"] = estado_esperado
 
         data.append(item)
 
@@ -2092,7 +2099,11 @@ def sincronizar_estado_rq(
         nuevo_estado = "EN_PROCESO"
     else:
         # Conservamos el estado técnico de envío original. Visualmente será ABIERTO.
-        nuevo_estado = "ENVIADO_RRLL" if str(row["TipoRQ"] or "").upper() == "REEMPLAZO" else "ENVIADO_SELECCION"
+        nuevo_estado = (
+            "ENVIADO_RRLL"
+            if str(row["TipoRQ"] or "").upper() == "REEMPLAZO" and row["EnviadoRRLL"]
+            else "ENVIADO_SELECCION"
+        )
 
     db.execute(
         text(
