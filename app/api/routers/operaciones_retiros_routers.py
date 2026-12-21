@@ -2,6 +2,7 @@
 
 import json
 import os
+import unicodedata
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -500,6 +501,27 @@ def _listar_perfiles_rq_con_cargos(db: Session) -> list[dict]:
         """)
     ).mappings().all()
     return [dict(row) for row in rows]
+
+
+def _obtener_tipificacion_cargo_rq(db: Session, id_cargo: int | None) -> int:
+    """Tipificación vigente del cargo al enviar una nueva RQ a Selección."""
+    fila = db.execute(text("""
+        SELECT c."NombreCargo", t."IdTipificacionRQSeleccion"
+        FROM public."Cargo" c
+        JOIN public."TipificacionRQSeleccion" t
+          ON t."IdTipificacionRQSeleccion" = c."IdTipificacionRQSeleccion"
+        WHERE c."IdCargo" = :id_cargo
+          AND c."Activo" = true AND t."Activo" = true
+        FOR SHARE OF c, t
+    """), {"id_cargo": id_cargo}).mappings().first()
+    if fila is None:
+        raise HTTPException(
+            status_code=409,
+            detail=("No es posible enviar la requisición a Selección. "
+                    "El cargo no tiene una tipificación activa configurada. "
+                    "Solicite a Talento Humano configurar el cargo en Gestión de cargos."),
+        )
+    return int(fila["IdTipificacionRQSeleccion"])
 
 
 def _validar_relacion_cargo_perfil_rq(
@@ -3606,6 +3628,24 @@ def _validar_tipo_contrato_rq_personal_nuevo(
     return row
 
 
+# Restricciones exclusivas de PERSONAL_NUEVO. El catálogo y la validación
+# general de motivos siguen disponibles para las RQ de retiro/reemplazo.
+MOTIVOS_EXCLUIDOS_RQ_PERSONAL_NUEVO = {
+    "RENUNCIA DEL TITULAR",
+    "CANCELACION DEL CONTRATO DEL TITULAR",
+    "REESTRUCTURACION DEL CARGO",
+    "FINALIZACION DE CONTRATO DE APRENDIZAJE",
+    "NUNCA INGRESO",
+}
+
+
+def _motivo_permitido_rq_personal_nuevo(nombre: str | None) -> bool:
+    texto = unicodedata.normalize("NFKD", str(nombre or ""))
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    normalizado = " ".join(texto.upper().split())
+    return bool(normalizado) and normalizado not in MOTIVOS_EXCLUIDOS_RQ_PERSONAL_NUEVO
+
+
 def _validar_motivo_vacante_rq_personal_nuevo(
     db: Session,
     id_motivo_vacante_rq: int,
@@ -3756,6 +3796,15 @@ def obtener_catalogos_rq_personal_nuevo(
         """)
     ).mappings().all()
 
+    motivos_activos = [
+        {
+            "IdMotivoVacanteRQ": int(row["IdMotivoVacanteRQ"]),
+            "NombreMotivoVacante": row["NombreMotivoVacante"],
+        }
+        for row in motivos
+        if bool(row["ActivoCatalogo"])
+    ]
+
     return {
         "success": True,
         "data": {
@@ -3765,13 +3814,12 @@ def obtener_catalogos_rq_personal_nuevo(
             "Perfiles": [dict(row) for row in perfiles],
             "Ciudades": [dict(row) for row in ciudades],
             "TiposContrato": [dict(row) for row in tipos_contrato],
-            "MotivosVacante": [
-                {
-                    "IdMotivoVacanteRQ": int(row["IdMotivoVacanteRQ"]),
-                    "NombreMotivoVacante": row["NombreMotivoVacante"],
-                }
-                for row in motivos
-                if bool(row["ActivoCatalogo"])
+            # Compatibilidad: Retiros consume MotivosVacante sin estas restricciones.
+            "MotivosVacante": motivos_activos,
+            "MotivosVacantePersonalNuevo": [
+                motivo
+                for motivo in motivos_activos
+                if _motivo_permitido_rq_personal_nuevo(motivo["NombreMotivoVacante"])
             ],
         },
     }
@@ -3782,7 +3830,7 @@ def crear_rq_personal_nuevo(
     IdCliente: int = Form(...),
     IdCargo: int = Form(...),
     IdPerfilRQ: int = Form(...),
-    CargoAprobadoPlanta: bool = Form(...),
+    CargoAprobadoPlanta: bool | None = Form(None),
     IdCiudad: str | None = Form(None),
     CiudadOtra: str | None = Form(None),
     IdTipoContrato: int = Form(...),
@@ -3874,14 +3922,21 @@ def crear_rq_personal_nuevo(
             db,
             IdTipoContrato,
         )
-        if IdTipoContrato == 2 and DuracionContratoMeses not in (2, 4, 6, 12):
-            raise HTTPException(400, "Seleccione una duración de 2, 4, 6 o 12 meses.")
+        if IdTipoContrato == 2 and DuracionContratoMeses not in (4, 6, 12):
+            raise HTTPException(400, "Seleccione una duración de 4, 6 o 12 meses.")
         if IdTipoContrato != 2 and DuracionContratoMeses is not None:
             raise HTTPException(400, "La duración solo aplica a término fijo.")
         motivo = _validar_motivo_vacante_rq_personal_nuevo(
             db,
             IdMotivoVacanteRQ,
         )
+        if not _motivo_permitido_rq_personal_nuevo(motivo["NombreMotivoVacante"]):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El motivo seleccionado no aplica a una requisición de personal nuevo.",
+            )
+
+        id_tipificacion = _obtener_tipificacion_cargo_rq(db, IdCargo)
 
         id_rq_operaciones = db.execute(
             text("""
@@ -3918,7 +3973,8 @@ def crear_rq_personal_nuevo(
                     "DuracionContratoMeses",
                     "CargoAprobadoPlanta",
                     "IdMotivoVacanteRQ",
-                    "IdEmpresaContratante"
+                    "IdEmpresaContratante",
+                    "IdTipificacionRQSeleccion"
                 )
                 VALUES (
                     NULL,
@@ -3953,7 +4009,8 @@ def crear_rq_personal_nuevo(
                     :duracion_contrato_meses,
                     :cargo_aprobado_planta,
                     :id_motivo_vacante_rq,
-                    :id_empresa_contratante
+                    :id_empresa_contratante,
+                    :id_tipificacion
                 )
                 RETURNING "IdRQOperaciones";
             """),
@@ -3973,6 +4030,7 @@ def crear_rq_personal_nuevo(
                 "cargo_aprobado_planta": CargoAprobadoPlanta,
                 "id_motivo_vacante_rq": IdMotivoVacanteRQ,
                 "id_empresa_contratante": IdEmpresaContratante,
+                "id_tipificacion": id_tipificacion,
             },
         ).scalar_one()
 
@@ -3997,7 +4055,7 @@ def crear_rq_personal_nuevo(
                 "IdTipoContrato": int(IdTipoContrato),
                 "DuracionContratoMeses": DuracionContratoMeses,
                 "TipoContrato": tipo_contrato["Descripcion"],
-                "CargoAprobadoPlanta": bool(CargoAprobadoPlanta),
+                "CargoAprobadoPlanta": CargoAprobadoPlanta,
                 "Turno": turno,
                 "IdMotivoVacanteRQ": int(IdMotivoVacanteRQ),
                 "MotivoVacante": motivo["NombreMotivoVacante"],
@@ -4798,6 +4856,10 @@ def enviar_rq_retiro_a_rrll(
                     rq."IdPazYSalvo",
                     rq."EstadoRQ",
                     rq."EnviadoRRLL",
+                    rq."TipoRQ",
+                    rq."RequiereReemplazo",
+                    rq."IdCargo",
+                    rq."EnviadoSeleccion",
                     psd."EstadoPazYSalvo"
                 FROM public."RetiroLaboral" rl
                 INNER JOIN LATERAL (
@@ -4878,11 +4940,25 @@ def enviar_rq_retiro_a_rrll(
                 ),
             )
 
+        tipificar = (
+            contexto["TipoRQ"] == "REEMPLAZO"
+            and bool(contexto["RequiereReemplazo"])
+            and not bool(contexto["EnviadoSeleccion"])
+        )
+        id_tipificacion = (
+            _obtener_tipificacion_cargo_rq(db, contexto["IdCargo"])
+            if tipificar else None
+        )
+
         db.execute(
             text("""
                 UPDATE public."RQOperaciones"
                 SET
                     "EstadoRQ" = 'ENVIADO_RRLL',
+                    "IdTipificacionRQSeleccion" = CASE
+                        WHEN :tipificar THEN :id_tipificacion
+                        ELSE "IdTipificacionRQSeleccion"
+                    END,
                     "EnviadoRRLL" = true,
                     "FechaEnvioRRLL" = CURRENT_TIMESTAMP,
                     "EnviadoSeleccion" = CASE
@@ -4905,6 +4981,8 @@ def enviar_rq_retiro_a_rrll(
             {
                 "usuario": usuario,
                 "id_rq_operaciones": contexto["IdRQOperaciones"],
+                "tipificar": tipificar,
+                "id_tipificacion": id_tipificacion,
             },
         )
 
