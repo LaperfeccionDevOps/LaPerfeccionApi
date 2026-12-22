@@ -1165,6 +1165,7 @@ def finalizar_retiro_nomina(
                 retiro["IdRegistroPersonal"],
                 id_vinculacion_laboral,
                 retiro["FechaRetiro"],
+                id_retiro_nomina=id_retiro_laboral,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

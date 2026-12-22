@@ -112,6 +112,7 @@ class GestionSalarialRepo:
                 hs."CreadoPor"
             FROM public."HistorialSalarioTrabajador" hs
             WHERE hs."IdRegistroPersonal" = :id_registro_personal
+              AND NOT hs."AnuladoPorRetiro"
             ORDER BY
                 hs."FechaDesde" DESC,
                 hs."IdHistorialSalario" DESC
@@ -142,6 +143,7 @@ class GestionSalarialRepo:
                 hs."FuenteSalario"
             FROM public."HistorialSalarioTrabajador" hs
             WHERE hs."IdRegistroPersonal" = :id_registro_personal
+              AND NOT hs."AnuladoPorRetiro"
               AND hs."FechaDesde" <= :fecha
               AND (
                   hs."FechaHasta" IS NULL
@@ -260,6 +262,7 @@ class GestionSalarialRepo:
         filas = self.db.execute(text('''
             SELECT * FROM public."HistorialSalarioTrabajador"
             WHERE "IdRegistroPersonal" = :id AND "FechaHasta" IS NULL
+              AND NOT "AnuladoPorRetiro"
             FOR UPDATE
         '''), {"id": id_registro_personal}).mappings().all()
         if len(filas) > 1:
@@ -273,11 +276,13 @@ class GestionSalarialRepo:
             WHERE "IdHistorialSalario" = :id
               AND "IdRegistroPersonal" = :persona
               AND "FechaHasta" IS NULL AND "FechaDesde" < :fecha
+              AND NOT "AnuladoPorRetiro"
             RETURNING "IdHistorialSalario", "FechaHasta"
         ''', dict(id=id_historial, persona=id_registro_personal, fecha=fecha_vigencia))
 
     def cerrar_historial_por_retiro(
-        self, id_registro_personal, id_vinculacion, fecha_retiro
+        self, id_registro_personal, id_vinculacion, fecha_retiro, *,
+        id_retiro_nomina=None
     ):
         # El llamador mantiene bloqueado RegistroPersonal.
         historial = self.obtener_historial_vigente_bloqueado(id_registro_personal)
@@ -286,6 +291,17 @@ class GestionSalarialRepo:
             return None
         if fecha_retiro is None:
             raise ValueError("El retiro no tiene fecha efectiva.")
+
+        # Solo Nomina puede regularizar vigencias posteriores a un retiro.
+        # Contratacion/reintegros conservan las validaciones originales.
+        if id_retiro_nomina is not None and any(
+            h["FechaDesde"] > fecha_retiro
+            or (h["FechaHasta"] is not None and h["FechaHasta"] > fecha_retiro)
+            for h in filas
+        ):
+            return self._regularizar_vigencias_por_retiro_nomina(
+                id_registro_personal, id_vinculacion, fecha_retiro, id_retiro_nomina
+            )
 
         if historial is not None:
             ciclo_historial = historial["IdVinculacionLaboral"]
@@ -330,12 +346,230 @@ class GestionSalarialRepo:
               AND "IdRegistroPersonal" = :persona
               AND "IdVinculacionLaboral" IS NOT DISTINCT FROM :vinculacion
               AND "FechaHasta" IS NULL
+              AND NOT "AnuladoPorRetiro"
               AND "FechaDesde" <= :fecha
             RETURNING "IdHistorialSalario", "FechaHasta"
         ''', dict(id=historial["IdHistorialSalario"],
                   persona=id_registro_personal,
                   vinculacion=historial["IdVinculacionLaboral"],
                   fecha=fecha_retiro))
+
+    def _regularizar_vigencias_por_retiro_nomina(self, persona, ciclo, fecha, retiro):
+        # El endpoint ya bloqueo RegistroPersonal, RetiroLaboral y el ciclo,
+        # y los actualizo dentro de esta MISMA transaccion. No hay commit aqui.
+        if ciclo is None:
+            raise ValueError("El retiro no identifica el ciclo a regularizar.")
+        parametros = dict(persona=persona, ciclo=ciclo, fecha=fecha, retiro=retiro)
+        acreditado = self.db.execute(text('''
+            SELECT vl."IdVinculacionLaboral", vl."Salario"
+            FROM public."VinculacionLaboral" vl
+            JOIN public."RetiroLaboral" rl
+              ON rl."IdVinculacionLaboral" = vl."IdVinculacionLaboral"
+             AND rl."IdRegistroPersonal" = vl."IdRegistroPersonal"
+            WHERE rl."IdRetiroLaboral" = :retiro
+              AND rl."IdRegistroPersonal" = :persona
+              AND rl."EstadoCasoRRLL" = 'CERRADO'
+              AND rl."FechaRetiro" = :fecha
+              AND vl."IdVinculacionLaboral" = :ciclo
+              AND vl."EstadoVinculacion" = 'RETIRADO'
+              AND vl."FechaRetiro" = :fecha
+              AND vl."FechaIngreso" <= :fecha
+            FOR UPDATE OF vl, rl
+        '''), parametros).mappings().one_or_none()
+        if acreditado is None:
+            raise ValueError("No se pudo acreditar el ciclo y la fecha efectiva del retiro.")
+
+        filas = self.db.execute(text('''
+            SELECT *
+            FROM public."HistorialSalarioTrabajador"
+            WHERE "IdRegistroPersonal" = :persona
+              AND NOT "AnuladoPorRetiro"
+            ORDER BY "FechaDesde", "IdHistorialSalario"
+            FOR UPDATE
+        '''), {"persona": persona}).mappings().all()
+        posteriores = [h for h in filas if h["FechaDesde"] > fecha]
+        aplicables = [
+            h for h in filas if h["FechaDesde"] <= fecha
+            and (h["FechaHasta"] is None or h["FechaHasta"] >= fecha)
+        ]
+        if len(aplicables) > 1 or any(
+            h["IdVinculacionLaboral"] != ciclo for h in posteriores + aplicables
+        ):
+            raise ValueError(
+                "Las vigencias involucradas no corresponden al ciclo del retiro. "
+                "No se modifico el historial."
+            )
+        vigente = aplicables[0] if aplicables else None
+        evidencia = None
+        if vigente is None:
+            # No fabricar un salario: si la primera vigencia del ciclo fue
+            # importada despues del retiro, recuperar el salario anterior
+            # unicamente del detalle exacto y validado de esa carga.
+            if not posteriores or any(
+                h["IdVinculacionLaboral"] == ciclo and h["FechaDesde"] <= fecha
+                for h in filas
+            ):
+                raise ValueError(
+                    "No existe una vigencia aplicable al retiro ni una carga "
+                    "inicial que permita acreditar el salario anterior."
+                )
+            if acreditado["Salario"] != posteriores[-1]["SalarioBasico"]:
+                raise ValueError(
+                    "El salario del ciclo no coincide con su ultima vigencia. "
+                    "No se puede reconstruir el salario anterior con seguridad."
+                )
+            evidencia = self._obtener_salario_anterior_carga_retiro(
+                posteriores[0], persona, ciclo
+            )
+            if evidencia is None:
+                raise ValueError(
+                    "No se pudo acreditar el salario anterior a la carga. "
+                    "Se requiere revisar el historial del ciclo."
+                )
+
+        # Mantener los IDs, fechas y valores originales: IncapacidadLiquidacion
+        # tiene FK al historial. Solo cambia la marca de aplicabilidad y se
+        # guarda la auditoria antes/despues dentro de la misma transaccion.
+        for h in posteriores:
+            self._anular_vigencia_posterior_retiro(h, parametros)
+
+        if vigente is not None:
+            if vigente["FechaHasta"] is None or vigente["FechaHasta"] > fecha:
+                return self._auditar_y_cerrar_vigencia_retiro(
+                    vigente, parametros
+                )
+            return {"IdHistorialSalario": vigente["IdHistorialSalario"], "FechaHasta": fecha}
+
+        # Primera carga sin historial anterior, con o sin aumento real:
+        # acreditar solo el dia del retiro con el salario ANTERIOR registrado
+        # en el detalle de carga (no con el nuevo salario ni con una suposicion
+        # sobre toda la antiguedad). No modificar ACC/VinculacionLaboral.
+        return self._registrar_salario_anterior_retiro(evidencia, parametros)
+
+    def _obtener_salario_anterior_carga_retiro(self, historial, persona, ciclo):
+        if historial["FuenteSalario"] != "MAESTRO_SINERGY":
+            return None
+        filas = self.db.execute(text('''
+            SELECT d."IdCargaMaestroSalarialDetalle",
+                   d."SalarioAnterior", d."SalarioNuevo",
+                   c."IdCargaMaestroSalarial"
+            FROM public."CargaMaestroSalarialDetalle" d
+            JOIN public."CargaMaestroSalarial" c
+              ON c."IdCargaMaestroSalarial" = d."IdCargaMaestroSalarial"
+            WHERE d."IdRegistroPersonal" = :persona
+              AND d."IdVinculacionLaboral" = :ciclo
+              AND d."EstadoValidacion" = 'VALIDADO'
+              AND d."EstadoAplicacion" IN ('ACTUALIZADO', 'SIN_CAMBIOS')
+              AND d."SalarioAnterior" > 0
+              AND d."SalarioAnterior" <> 'NaN'::numeric
+              AND d."SalarioAnterior" <= d."SalarioNuevo"
+              AND d."SalarioNuevo" = :salario
+              AND c."FechaVigencia" = :fecha_desde
+              AND c."Estado" IN ('APLICADA', 'APLICADA_PARCIALMENTE')
+              AND (
+                  :motivo = 'Carga salarial ' || CAST(c."IdCargaMaestroSalarial" AS text)
+                  OR :motivo = 'Correccion salarial ' || CAST(c."IdCargaMaestroSalarial" AS text)
+              )
+              AND (
+                  d."EstadoAplicacion" <> 'SIN_CAMBIOS'
+                  OR d."SalarioAnterior" = d."SalarioNuevo"
+              )
+        '''), dict(
+            persona=persona, ciclo=ciclo,
+            salario=historial["SalarioBasico"],
+            fecha_desde=historial["FechaDesde"], motivo=historial["MotivoCambio"]
+        )).mappings().all()
+        return dict(filas[0]) if len(filas) == 1 else None
+
+    def _anular_vigencia_posterior_retiro(self, historial, parametros):
+        # No eliminar el registro ni modificar el salario o fechas originales.
+        return self._ejecutar_una_fila('''
+            WITH anterior AS (
+                SELECT hs.*
+                FROM public."HistorialSalarioTrabajador" hs
+                WHERE hs."IdHistorialSalario" = :id
+                  AND hs."IdRegistroPersonal" = :persona
+                  AND hs."IdVinculacionLaboral" = :ciclo
+                  AND hs."FechaDesde" > :fecha
+                  AND NOT hs."AnuladoPorRetiro"
+                FOR UPDATE
+            ), anulado AS (
+                UPDATE public."HistorialSalarioTrabajador" AS hs
+                SET "AnuladoPorRetiro" = true
+                FROM anterior a
+                WHERE hs."IdHistorialSalario" = a."IdHistorialSalario"
+                  AND NOT hs."AnuladoPorRetiro"
+                RETURNING hs.*
+            )
+            INSERT INTO public."HistorialSalarioRetiroAuditoria" (
+                "IdRetiroLaboral", "IdRegistroPersonal", "IdVinculacionLaboral",
+                "IdHistorialSalario", "FechaRetiro", "Accion", "RegistroAnterior",
+                "RegistroPosterior"
+            )
+            SELECT :retiro, :persona, :ciclo, a."IdHistorialSalario",
+                   :fecha, 'ANULAR_POSTERIOR', to_jsonb(a), to_jsonb(n)
+            FROM anterior a JOIN anulado n
+              ON n."IdHistorialSalario" = a."IdHistorialSalario"
+            RETURNING "IdHistorialSalario"
+        ''', {**parametros, "id": historial["IdHistorialSalario"]})
+
+    def _auditar_y_cerrar_vigencia_retiro(self, historial, parametros):
+        return self._ejecutar_una_fila('''
+            WITH anterior AS (
+                SELECT hs.*
+                FROM public."HistorialSalarioTrabajador" hs
+                WHERE hs."IdHistorialSalario" = :id
+                  AND hs."IdRegistroPersonal" = :persona
+                  AND hs."IdVinculacionLaboral" = :ciclo
+                  AND NOT hs."AnuladoPorRetiro"
+                  AND hs."FechaDesde" <= :fecha
+                  AND (hs."FechaHasta" IS NULL OR hs."FechaHasta" > :fecha)
+                FOR UPDATE
+            ), cambiado AS (
+                UPDATE public."HistorialSalarioTrabajador" AS hs
+                SET "FechaHasta" = CAST(:fecha AS date)
+                FROM anterior a
+                WHERE hs."IdHistorialSalario" = a."IdHistorialSalario"
+                RETURNING hs.*
+            )
+            INSERT INTO public."HistorialSalarioRetiroAuditoria" (
+                "IdRetiroLaboral", "IdRegistroPersonal", "IdVinculacionLaboral",
+                "IdHistorialSalario", "FechaRetiro", "Accion", "RegistroAnterior",
+                "RegistroPosterior"
+            )
+            SELECT :retiro, :persona, :ciclo, c."IdHistorialSalario",
+                   :fecha, 'CERRAR_VIGENCIA', to_jsonb(a), to_jsonb(c)
+            FROM anterior a JOIN cambiado c
+              ON c."IdHistorialSalario" = a."IdHistorialSalario"
+            RETURNING "IdHistorialSalario", "FechaRetiro" AS "FechaHasta"
+        ''', {**parametros, "id": historial["IdHistorialSalario"]})
+
+    def _registrar_salario_anterior_retiro(self, evidencia, parametros):
+        return self._ejecutar_una_fila('''
+            WITH nuevo AS (
+                INSERT INTO public."HistorialSalarioTrabajador" (
+                    "IdRegistroPersonal", "IdVinculacionLaboral", "SalarioBasico",
+                    "FechaDesde", "FechaHasta", "FuenteSalario", "MotivoCambio", "CreadoPor"
+                ) VALUES (
+                    :persona, :ciclo, :salario, :fecha, :fecha,
+                    'REGULARIZACION_RETIRO', :motivo, 'nomina'
+                )
+                RETURNING *
+            )
+            INSERT INTO public."HistorialSalarioRetiroAuditoria" (
+                "IdRetiroLaboral", "IdRegistroPersonal", "IdVinculacionLaboral",
+                "IdHistorialSalario", "FechaRetiro", "Accion",
+                "RegistroPosterior", "IdCargaMaestroSalarialDetalle"
+            )
+            SELECT :retiro, :persona, :ciclo, n."IdHistorialSalario",
+                   :fecha, 'RECUPERAR_SALARIO_ANTERIOR', to_jsonb(n), :detalle
+            FROM nuevo n
+            RETURNING "IdHistorialSalario", "FechaRetiro" AS "FechaHasta"
+        ''', {
+            **parametros, "salario": evidencia["SalarioAnterior"],
+            "detalle": evidencia["IdCargaMaestroSalarialDetalle"],
+            "motivo": f'Salario anterior de carga {evidencia["IdCargaMaestroSalarial"]} al retiro'
+        })
 
     def registrar_historial_reintegro(self, persona, ciclo, salario, fecha, usuario):
         # RegistroPersonal bloqueado por Contratación; el ciclo nuevo ya
