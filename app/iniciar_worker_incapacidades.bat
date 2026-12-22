@@ -15,6 +15,6 @@ REM DIRECTORIO INDEPENDIENTE DE LOGS
 if not exist "logs_incapacidades" mkdir "logs_incapacidades"
 
 REM EJECUCION AUTOMATICA DEL WORKER
-python -u -m utilidades.cola_incapacidades_service --continuo --intervalo 30 >> "logs_incapacidades\worker.log" 2>&1
+"..\entorno_venv\Scripts\python.exe" -u -m utilidades.cola_incapacidades_service --continuo --intervalo 30 >> "logs_incapacidades\worker.log" 2>&1
 
 exit /b %ERRORLEVEL%
