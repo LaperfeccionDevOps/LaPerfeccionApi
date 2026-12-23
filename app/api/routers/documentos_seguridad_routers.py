@@ -543,6 +543,96 @@ def eliminar_documento_seguridad_por_tipo(
             ),
         ) from error
 
+# Tipos individuales de la carpeta de Contratación.
+# Dotación (36) y Otro sí (64) conservan su endpoint existente.
+TIPOS_CONTRATACION_INDIVIDUALES = {20, 26, 27, 31, 37, 57, 62, 65, 74}
+
+
+@router.delete(
+    "/registro/{id_registro_personal}/tipo/{id_tipo_documentacion}/documento/{id_documento}"
+)
+def eliminar_documento_contratacion_exacto(
+    id_registro_personal: int,
+    id_tipo_documentacion: int,
+    id_documento: int,
+    id_vinculacion_laboral: int | None = None,
+    db: Session = Depends(get_db),
+    current=Depends(require_roles_ids(1, 2, 3, 5, 13, 15)),
+):
+    """Elimina exclusivamente el adjunto seleccionado de Contratación."""
+    try:
+        if id_tipo_documentacion not in TIPOS_CONTRATACION_INDIVIDUALES:
+            raise HTTPException(status_code=400, detail="Tipo documental no habilitado para esta eliminación.")
+        # Verificar la identidad real en BD, sin inferir el ciclo por la vista.
+        relaciones = (
+            db.query(RelacionTipoDocumentacionORM)
+            .join(DocumentacionORM, RelacionTipoDocumentacionORM.IdDocumento == DocumentacionORM.IdDocumento)
+            .filter(
+                RelacionTipoDocumentacionORM.IdRegistroPersonal == id_registro_personal,
+                RelacionTipoDocumentacionORM.IdDocumento == id_documento,
+                DocumentacionORM.IdTipoDocumentacion == id_tipo_documentacion,
+            )
+            .with_for_update()
+            .limit(2)
+            .all()
+        )
+        if not relaciones:
+            raise HTTPException(status_code=404, detail="No existe el documento seleccionado para este trabajador.")
+        if len(relaciones) != 1:
+            raise HTTPException(status_code=409, detail="La relación documental es ambigua. No se eliminó ningún archivo.")
+        relacion = relaciones[0]
+        ciclo_doc = relacion.IdVinculacionLaboral
+        if id_vinculacion_laboral is not None and ciclo_doc != id_vinculacion_laboral:
+            raise HTTPException(status_code=409, detail="El documento no pertenece al ciclo indicado.")
+
+        ultimo_ciclo = db.execute(text("""
+            SELECT "IdVinculacionLaboral", "NumeroCiclo", "EstadoVinculacion"
+            FROM public."VinculacionLaboral"
+            WHERE "IdRegistroPersonal" = :id
+            ORDER BY "NumeroCiclo" DESC, "IdVinculacionLaboral" DESC
+            LIMIT 1 FOR UPDATE
+        """), {"id": id_registro_personal}).mappings().first()
+        if ciclo_doc is not None:
+            if (
+                not ultimo_ciclo
+                or ultimo_ciclo["IdVinculacionLaboral"] != ciclo_doc
+                or str(ultimo_ciclo["EstadoVinculacion"] or "").strip().upper() not in {"EN_PROCESO", "ACTIVO"}
+            ):
+                raise HTTPException(status_code=409, detail="No se permite eliminar documentos de ciclos laborales históricos.")
+        elif ultimo_ciclo and (
+            ultimo_ciclo["NumeroCiclo"] != 1
+            or str(ultimo_ciclo["EstadoVinculacion"] or "").strip().upper() not in {"EN_PROCESO", "ACTIVO"}
+        ):
+            raise HTTPException(status_code=409, detail="El documento sin ciclo identificado puede pertenecer a un histórico. No se eliminó.")
+
+        # No borrar un documento compartido por otra relación.
+        referencias = db.query(RelacionTipoDocumentacionORM).filter(
+            RelacionTipoDocumentacionORM.IdDocumento == id_documento
+        ).count()
+        if referencias != 1:
+            raise HTTPException(status_code=409, detail="El documento tiene relaciones adicionales. No se eliminó.")
+
+        documento = db.query(DocumentacionORM).filter(
+            DocumentacionORM.IdDocumento == id_documento
+        ).first()
+        if documento is None:
+            raise HTTPException(status_code=404, detail="No existe el documento seleccionado.")
+
+        db.delete(relacion)
+        db.flush()
+        db.delete(documento)
+        db.commit()
+        return {"ok": True, "IdDocumento": id_documento,
+                "IdRegistroPersonal": id_registro_personal,
+                "IdVinculacionLaboral": ciclo_doc}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="No fue posible eliminar el documento seleccionado.") from error
+
+
 @router.delete("/registro/{id_registro_personal}/pruebas/{id_documento}")
 def eliminar_prueba_conocimiento(
     id_registro_personal: int,
