@@ -399,6 +399,35 @@ def listar_aspirantes(
 
         # Perfil y zona son atributos de Selección, independientes del ciclo laboral.
         if paginado_seleccion:
+            # Solo el listado de Selección debe mostrar el cargo efectivo de la RQ.
+            # Usa las mismas condiciones que GET /asignacion-cargo-cliente/{id}.
+            # Si no hay RQ aplicable, conserva exactamente el cargo tradicional.
+            sql = sql.replace(
+                'CARG."NombreCargo",',
+                'COALESCE(RQ_CARGO."NombreCargo", CARG."NombreCargo") AS "NombreCargo",',
+                1,
+            )
+            sql = sql.replace('WHERE 1=1', """LEFT JOIN LATERAL (
+                SELECT ca_rq."NombreCargo"
+                FROM public."RQCandidato" rc_cargo
+                INNER JOIN public."RQOperaciones" rq_cargo
+                    ON rq_cargo."IdRQOperaciones" = rc_cargo."IdRQOperaciones"
+                LEFT JOIN public."Cargo" ca_rq
+                    ON ca_rq."IdCargo" = rq_cargo."IdCargo"
+                WHERE rc_cargo."IdRegistroPersonal" = rp."IdRegistroPersonal"
+                  AND rp."IdEstadoProceso" IN (18, 19, 20, 21, 22, 24, 26)
+                  AND rc_cargo."Activo" = TRUE
+                  AND rq_cargo."Activo" = TRUE
+                  AND rq_cargo."EnviadoSeleccion" = TRUE
+                  AND rq_cargo."IdCargo" IS NOT NULL
+                  AND rq_cargo."IdCliente" IS NOT NULL
+                  AND rc_cargo."Salario" IS NOT NULL
+                  AND COALESCE(rq_cargo."EstadoRQ", '') NOT IN ('CANCELADA', 'ANULADA')
+                ORDER BY COALESCE(rc_cargo."FechaActualizacion", rc_cargo."FechaVinculacion") DESC,
+                         rc_cargo."IdRQCandidato" DESC
+                LIMIT 1
+            ) RQ_CARGO ON TRUE
+            WHERE 1=1""", 1)
             sql = sql.replace('SELECT DISTINCT', '''SELECT DISTINCT
                 APZS."IdPerfilRQ" AS "IdPerfilRQ",
                 PRQ."CodigoPerfil" AS "CodigoPerfil",
